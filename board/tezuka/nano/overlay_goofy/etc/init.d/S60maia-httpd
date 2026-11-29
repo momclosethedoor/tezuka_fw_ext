@@ -6,8 +6,13 @@ payload=/usr/libexec/zefir
 pidfile=$run_dir/agent.pid
 
 prepare_radio() {
-    mkdir -p "$run_dir"
+    mkdir -p "$run_dir" /run/goofy
     exec >>"$run_dir/boot.log" 2>&1
+    # Serialize reset, driver rebind and calibration with the lease worker.
+    exec 8>/run/goofy/radio.lock
+    flock -x 8
+    ready_dir=/tmp/pl-uart-obs-session
+    rm -f "$ready_dir/phase"
     cd "$payload"
     test "$(uname -r)" = 6.12.77
 
@@ -51,11 +56,11 @@ prepare_radio() {
     # Both the control service and its reader use the same readiness marker.
     test -c /dev/obs_cap2
     test -c /dev/obs_fl_guard
-    ready_dir=/tmp/pl-uart-obs-session
     mkdir -p "$ready_dir"
     phase=$(mktemp "$ready_dir/.phase.XXXXXX")
     printf '%s\n' OBS_READY >"$phase"
     mv "$phase" "$ready_dir/phase"
+    exec 8>&-
     exec /usr/bin/maia-delivery --system-control "$run_dir/owner.json" --listen 0.0.0.0:18080
 }
 

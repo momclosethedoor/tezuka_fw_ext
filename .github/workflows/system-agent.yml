@@ -37,6 +37,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+      - name: Check lease startup and video ownership
+        run: sh tools/test-lease-video.sh
       - uses: actions/download-artifact@v8
         with:
           name: obs-kernel-kit
@@ -96,8 +98,9 @@ jobs:
           find tools/obs-agent/maia-httpd/src -type f -exec sha256sum '{}' + > agent-artifact/source-sha256.txt
           sha256sum tools/obs-guard/obs-field1.c tools/obs-guard/obs-ffm1-iio.c tools/obs-guard/obs-field-{capture,egress,preview}.h tools/obs-guard/obs-fsb1-stream.h tools/obs-guard/obs-watch-{io,policy}.h >> agent-artifact/source-sha256.txt
           cp board/tezuka/nano/overlay_goofy/usr/sbin/goofy_lease.sh agent-artifact/
+          cp board/tezuka/nano/overlay_goofy/usr/lib/goofy/video-ready.sh agent-artifact/
           cd agent-artifact
-          sha256sum maia-httpd obs-field1 obs-ffm1-iio goofy_lease.sh elf.txt source-sha256.txt > SHA256SUMS
+          sha256sum maia-httpd obs-field1 obs-ffm1-iio goofy_lease.sh video-ready.sh elf.txt source-sha256.txt > SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           name: obs007c-main-agent

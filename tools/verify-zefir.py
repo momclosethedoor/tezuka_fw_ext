@@ -62,7 +62,7 @@ def rootfs_files(raw):
         if name == 'TRAILER!!!':
             return result
         if name.startswith(('usr/libexec/zefir/', 'etc/init.d/S60')) or name in (
-            'usr/bin/maia-delivery', 'usr/sbin/goofy_lease.sh', 'opt/vfat.img',
+            'usr/bin/maia-delivery', 'usr/sbin/goofy_lease.sh', 'usr/lib/goofy/video-ready.sh', 'opt/vfat.img',
         ):
             result[name] = (values[1], raw[pos:pos + values[6]])
         pos = aligned(pos + values[6])
@@ -111,10 +111,13 @@ def main(images, agent):
     for path, built in (
         ('usr/bin/maia-delivery', 'maia-httpd'),
         ('usr/libexec/zefir/obs-ffm1-iio', 'obs-ffm1-iio'),
-        ('usr/sbin/goofy_lease.sh', 'goofy_lease.sh'),
     ):
         mode, file_data = files[path]
         assert mode & 0o111 and file_data == (agent / built).read_bytes(), path
+    overlay = Path(__file__).resolve().parents[1] / 'board/tezuka/nano/overlay_goofy'
+    for path in ('usr/sbin/goofy_lease.sh', 'usr/lib/goofy/video-ready.sh'):
+        assert files[path][1] == (overlay / path).read_bytes(), path
+    assert files['usr/sbin/goofy_lease.sh'][0] & 0o111
     for path in ('obs_dma.ko', 'obs_ad9361.ko', 'obs-fl-ctl'):
         assert files['usr/libexec/zefir/' + path][1].startswith(b'\x7fELF')
     init = files['etc/init.d/S60maia-httpd'][1]

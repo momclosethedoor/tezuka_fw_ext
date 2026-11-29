@@ -15,6 +15,7 @@
 # Записи: TX-атрибуты ad9361-phy; 0x7C460038 — только без сторожа видео.
 
 . /usr/lib/goofy/tx.sh
+. /usr/lib/goofy/video-ready.sh
 
 RUN=${GOOFY_RUN:-/run/goofy}
 BROKER=${GOOFY_BROKER:-127.0.0.1}
@@ -25,12 +26,14 @@ T_STATE=state/goofy/lease
 OK_FILE=$RUN/lease_ok
 RADIO_FILE=$RUN/lease-radio.$$
 RADIO_PID=
-V_PID=/run/pl_video/pl_video_ctl.pid
-R_ID=0x7C460000
+VIDEO_RUN=${PL_VIDEO_RUN:-/run/pl_video}
 R_CTL=0x7C460038
 R_STAT=0x7C46003C
 
-mkdir -p "$RUN" || exit 1
+mkdir -p "$RUN" "$VIDEO_RUN" || exit 1
+# Acquire ownership before removing a live permission marker or replacing FIFOs.
+exec 9>"$RUN/lease.lock"
+flock -n 9 || exit 1
 rm -f "$OK_FILE"  # до первого решения аренды нет (отказ в безопасную сторону)
 echo $$ >"$RUN/goofy_lease.pid"
 HB_FIFO=$RUN/hb.fifo
@@ -40,13 +43,14 @@ mkfifo "$HB_FIFO" "$PUB_FIFO" || exit 1
 exec 3<>"$HB_FIFO" 4<>"$PUB_FIFO"
 trap '' PIPE
 
-( exec 3<&- 4<&-; while :; do mosquitto_sub -h "$BROKER" -i goofy_lease_sub -R -t "$T_HB" 2>/dev/null; sleep 1; done ) >"$HB_FIFO" &
+( exec 3<&- 4<&- 9>&-; while :; do mosquitto_sub -h "$BROKER" -i goofy_lease_sub -R -t "$T_HB" 2>/dev/null; sleep 1; done ) >"$HB_FIFO" &
 SUB_PID=$!
-( exec 3<&- 4<&-; while :; do mosquitto_pub -h "$BROKER" -i goofy_lease_pub -r -l -t "$T_STATE" \
+( exec 3<&- 4<&- 9>&-; while :; do mosquitto_pub -h "$BROKER" -i goofy_lease_pub -r -l -t "$T_STATE" \
 	--will-topic "$T_STATE" --will-retain --will-payload '{"alive":false}' 2>/dev/null; sleep 1; done ) <"$PUB_FIFO" &
 PUB_PID=$!
 
 cleanup() {
+	trap '' TERM INT HUP
 	rm -f "$OK_FILE"
 	[ -z "$RADIO_PID" ] || kill "$RADIO_PID" 2>/dev/null
 	rm -f "$RADIO_FILE" "$RADIO_FILE.tmp"
@@ -97,8 +101,6 @@ TX_STATE=unknown TX_PD="?" TX_G0="?" TX_G1="-"
 TX_SAMPLE_MS=-1
 PHY="" MIN_MDB=""
 
-MAIA=0
-[ "$(devmem $R_ID 32)" = 0x6169616D ] && [ $(( ($(devmem $R_STAT 32) >> 24) & 255 )) -eq 253 ] && MAIA=1
 
 heartbeat() {
 	field seq; [ -n "$V" ] || return
@@ -124,8 +126,7 @@ read_tx() {
 }
 
 enforce_tx() {
-	read_tx || return
-	[ $TX_STATE = off ] && return
+	[ "$TX_STATE" = on ] || return
 	# A fresh heartbeat may have arrived while the radio read was in flight.
 	[ ! -e "$OK_FILE" ] && [ -e "$FLAG" ] || return
 	_was="pd=$TX_PD g0=$TX_G0 g1=$TX_G1"
@@ -141,19 +142,27 @@ enforce_tx() {
 	DIRTY=1
 }
 
-enforce_video() {
-	[ $MAIA = 1 ] || return
-	_p=""
-	read -r _p 2>/dev/null <"$V_PID"
-	[ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && return  # сторож видео сам держит mode 0 без lease_ok
-	_c=$(( $(devmem $R_CTL 32) ))
-	if [ $(( _c & 3 )) -ne 0 ]; then
-		devmem $R_CTL 32 $(( (_c & 12) | 16 ))
-		logger -t goofy_lease "сторож видео не запущен: 0x38 mode $(( _c & 3 )) -> 0"
+# Called with the radio and lease decision locks held. A running video
+# controller owns this lock for its lifetime and enforces lease_ok itself.
+enforce_video() (
+	exec 7>"$VIDEO_RUN/owner.lock"
+	flock -n 7 || exit 0
+	goofy_video_ready || exit 0
+	status=$(devmem "$R_STAT" 32) || exit 1
+	case "$status" in 0x[Ff][Dd]??????) ;; *) exit 0 ;; esac
+	control=$(devmem "$R_CTL" 32) || exit 1
+	case "$control" in 0x????????) ;; *) exit 1 ;; esac
+	if [ $((control & 3)) -ne 0 ]; then
+		devmem "$R_CTL" 32 $(( (control & 12) | 16 )) || exit 1
+		logger -t goofy_lease "video mode $((control & 3)) -> 0"
 	fi
-}
+)
 
 radio_tick() {
+	if [ -n "$RADIO_PID" ] && ! kill -0 "$RADIO_PID" 2>/dev/null; then
+		wait "$RADIO_PID" 2>/dev/null
+		RADIO_PID=
+	fi
 	if [ -r "$RADIO_FILE" ]; then
 		IFS='|' read -r TX_SAMPLE_MS TX_STATE TX_PD TX_G0 TX_G1 FORCED FAILS <"$RADIO_FILE"
 	fi
@@ -162,19 +171,18 @@ radio_tick() {
 	if [ "$TX_SAMPLE_MS" -lt 0 ] || [ $((NOW - TX_SAMPLE_MS)) -gt 2000 ]; then
 		TX_STATE=unknown TX_PD="?" TX_G0="?" TX_G1="-"
 	fi
-	if [ -n "$RADIO_PID" ]; then
-		kill -0 "$RADIO_PID" 2>/dev/null && return
-		wait "$RADIO_PID" 2>/dev/null
-	fi
+	[ -z "$RADIO_PID" ] || return 0
 	(
-		exec 3<&- 4<&-
+		exec 3<&- 4<&- 9>&-
 		exec 5>"$RUN/radio.lock"
 		flock -n 5 || { trace_lease radio_busy; exit 0; }
+		# Telemetry can stall during a driver rebind. Do not block grants on a read.
+		read_tx || :
+		exec 6>"$RUN/decision.lock"
+		flock -n 6 || exit 0
 		if [ ! -e "$OK_FILE" ] && [ -e "$FLAG" ]; then
 			enforce_tx
 			[ -e "$OK_FILE" ] || enforce_video
-		else
-			read_tx
 		fi
 		now_ms
 		printf '%s|%s|%s|%s|%s|%s|%s\n' "$NOW" "$TX_STATE" "$TX_PD" "$TX_G0" "$TX_G1" "$FORCED" "$FAILS" >"$RADIO_FILE.tmp"
@@ -183,6 +191,14 @@ radio_tick() {
 	RADIO_PID=$!
 }
 
+# Grant permission only when an earlier forced-off action has finished.
+# Open the lock separately in each process; the heartbeat loop never waits.
+grant_permission() (
+	exec 6>"$RUN/decision.lock"
+	flock -n 6 || exit 1
+	: >"$OK_FILE"
+)
+
 tick() {
 	if [ -e "$FLAG" ]; then EN=1; else EN=0; fi
 	_l=0
@@ -190,8 +206,7 @@ tick() {
 	[ $_l = $LEASE ] || DIRTY=1
 	LEASE=$_l
 	if [ $EN = 0 ] || [ $LEASE = 1 ]; then
-		if [ ! -e "$OK_FILE" ]; then
-			: >"$OK_FILE"
+		if [ ! -e "$OK_FILE" ] && grant_permission; then
 			if [ $EN = 0 ]; then logger -t goofy_lease "аренда не требуется (нет $FLAG)"
 			else logger -t goofy_lease "аренда есть (host $HOST): TX и видео разрешены"; fi
 			DIRTY=1

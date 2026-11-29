@@ -34,6 +34,8 @@
 #   Сброс банка (sdr_reset) обнуляет 0x38 и 0x40 вместе: в mode 1 его ловит сторож 0x38 (200 мс) и
 #   восстанавливает оба регистра; в mode 0 расхождение 0x40 ловится раз в секунду.
 
+. /usr/lib/goofy/video-ready.sh
+
 RUN=${PL_VIDEO_RUN:-/run/pl_video}
 BROKER=${PL_VIDEO_BROKER:-127.0.0.1}
 PERIOD_MS=${PL_VIDEO_PERIOD_MS:-200}
@@ -51,6 +53,10 @@ R_VINFO=0x7C46004C
 V_MASK=383  # биты 0-6 и 8 регистра 0x40 (7 — импульс counters_clear, читается 0)
 
 mkdir -p "$RUN" || exit 1
+exec 7>"$RUN/owner.lock"
+flock -n 7 || { sleep 1; flock -n 7 || exit 1; }
+# The fallback lease enforcer uses the same lock. Wait for the register bank.
+until goofy_video_ready; do sleep 1; done
 echo $$ > "$RUN/pl_video_ctl.pid"
 CMD_FIFO="$RUN/cmd.fifo"
 PUB_FIFO="$RUN/pub.fifo"
@@ -60,9 +66,9 @@ mkfifo "$CMD_FIFO" "$PUB_FIFO" || exit 1
 exec 3<>"$CMD_FIFO" 4<>"$PUB_FIFO"
 trap '' PIPE
 
-( exec 3<&- 4<&-; while :; do mosquitto_sub -h "$BROKER" -i pl_video_sub -t "$T_CMD" 2>/dev/null; sleep 1; done ) >"$CMD_FIFO" &
+( exec 3<&- 4<&- 7>&-; while :; do mosquitto_sub -h "$BROKER" -i pl_video_sub -t "$T_CMD" 2>/dev/null; sleep 1; done ) >"$CMD_FIFO" &
 SUB_PID=$!
-( exec 3<&- 4<&-; while :; do mosquitto_pub -h "$BROKER" -i pl_video_pub -r -l -t "$T_STATE" \
+( exec 3<&- 4<&- 7>&-; while :; do mosquitto_pub -h "$BROKER" -i pl_video_pub -r -l -t "$T_STATE" \
 	--will-topic "$T_STATE" --will-retain --will-payload '{"alive":false}' 2>/dev/null; sleep 1; done ) <"$PUB_FIFO" &
 PUB_PID=$!
 

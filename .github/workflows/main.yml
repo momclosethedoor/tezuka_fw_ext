@@ -223,7 +223,6 @@ jobs:
           overlay=board/tezuka/nano/overlay_goofy
           install -Dm755 zefir-arm/maia-httpd "$overlay/usr/bin/maia-delivery"
           install -Dm755 zefir-arm/obs-ffm1-iio "$overlay/usr/libexec/zefir/obs-ffm1-iio"
-          install -Dm755 zefir-arm/goofy_lease.sh "$overlay/usr/sbin/goofy_lease.sh"
 
       # Hashed on package version pins -- defconfig flag toggles
       # don't change tarball identity, so they shouldn't invalidate.
