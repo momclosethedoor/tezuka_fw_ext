@@ -1,13 +1,15 @@
-use super::{Shared, StatusQuery, status, submit, tx, STOP_RUNTIME};
+use super::{Shared, StatusQuery, clock_ns, status, submit, tx, STOP_RUNTIME};
 use axum::{
     Json,
-    extract::{Query, State, ws::{Message, WebSocket, WebSocketUpgrade}},
-    response::Response,
+    extract::{ConnectInfo, Query, State, ws::{Message, WebSocket, WebSocketUpgrade}},
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
+    net::SocketAddr,
     os::unix::fs::OpenOptionsExt,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
@@ -173,7 +175,14 @@ impl Drop for Lease {
     }
 }
 
-pub(super) async fn upgrade(State(shared): State<Arc<Shared>>, ws: WebSocketUpgrade) -> Response {
+pub(super) async fn upgrade(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if peer.ip() != shared.controller_ip {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.max_message_size(1024 * 1024).max_frame_size(1024 * 1024)
         .on_upgrade(move |mut ws| async move {
             let Some(serial) = shared.transport.claim() else { return };
@@ -202,7 +211,14 @@ async fn run(ws: &mut WebSocket, shared: &Arc<Shared>, serial: u64) {
                 if changed.is_err() { break; }
                 let event = routes.borrow_and_update().clone();
                 let Some(event) = event else { continue };
-                json!({"op":"route", "ticket":event.ticket, "event":event.event})
+                if !send(ws, json!({"op":"route", "ticket":event.ticket, "event":event.event})).await { break; }
+                let mut inbox = shared.inbox.lock().unwrap();
+                let pending = &mut inbox.route_pending;
+                if pending["detected_arm_ns"] == event.event["detected_arm_ns"]
+                    && pending["attempt"] == event.event["attempt"] {
+                    pending["sent_arm_ns"] = json!(clock_ns().to_string());
+                }
+                continue;
             }
             message = ws.recv() => {
                 let request = match message {

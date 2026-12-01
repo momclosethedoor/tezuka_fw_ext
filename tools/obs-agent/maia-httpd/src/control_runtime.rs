@@ -22,7 +22,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -231,6 +231,7 @@ struct Shared {
     switch: AtomicBool,
     shutdown: AtomicBool,
     transport: session::Transport,
+    controller_ip: IpAddr,
 }
 
 fn int(v: &Value, k: &str, lo: u64, hi: u64) -> Result<u64> {
@@ -1290,13 +1291,6 @@ fn acknowledge(
             r.send_started_ns = clock_ns();
             q.route_pending["send_started_arm_ns"] = json!(r.send_started_ns.to_string());
             r.ticket = shared.transport.offer(q.route_pending.clone());
-            if r.ticket.is_some() {
-                r.sent_ns = clock_ns();
-                q.route_pending["sent_arm_ns"] = json!(r.sent_ns.to_string());
-                if r.trace {
-                    trace_control("route_sent", ||json!([generation,version,epoch,position,id,r.attempt]));
-                }
-            }
         }
     }
     if let Some(ticket) = r.ticket {
@@ -3144,6 +3138,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         switch: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         transport: session::Transport::new(),
+        controller_ip: c.route.ip(),
     });
     let acquisition = std::thread::spawn({
         let shared = shared.clone();
@@ -3174,7 +3169,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
             get(crate::field1_control::get).post(crate::field1_control::post),
         )
         .with_state(shared.clone());
-    let served = axum::serve(listener, app)
+    let served = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
             while !STOP_RUNTIME.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
