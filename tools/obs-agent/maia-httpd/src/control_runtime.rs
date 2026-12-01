@@ -8,6 +8,7 @@ mod guard_take;
 mod loop_grid;
 mod mixer_math;
 mod plan_math;
+mod session;
 mod tx;
 mod video_egress;
 mod video_profile;
@@ -229,6 +230,7 @@ struct Shared {
     wake: Condvar,
     switch: AtomicBool,
     shutdown: AtomicBool,
+    transport: session::Transport,
 }
 
 fn int(v: &Value, k: &str, lo: u64, hi: u64) -> Result<u64> {
@@ -1184,6 +1186,7 @@ const ACK_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct Route {
     stream: Option<TcpStream>,
+    ticket: Option<u64>,
     key: (u64, u32, u64, u32, u32, u32),
     out: Vec<u8>,
     written: usize,
@@ -1248,6 +1251,7 @@ fn acknowledge(
         shared.inbox.lock().unwrap().route_pending = v;
         *route = Some(Route {
             stream: None,
+            ticket: None,
             key,
             out,
             written: 0,
@@ -1271,7 +1275,10 @@ fn acknowledge(
         r.send_started_ns = 0;
         r.sent_ns = 0;
         r.input.clear();
-        r.stream = TcpStream::connect_timeout(&c.route, Duration::from_millis(50)).ok();
+        let session = shared.transport.switched.load(Ordering::Acquire);
+        r.stream = if session { None } else {
+            TcpStream::connect_timeout(&c.route, Duration::from_millis(50)).ok()
+        };
         if let Some(stream) = &r.stream {
             stream.set_nonblocking(true).map_err(|e| e.to_string())?;
         }
@@ -1279,7 +1286,25 @@ fn acknowledge(
         q.route_pending["attempt"] = json!(r.attempt);
         q.route_pending["send_started_arm_ns"] = Value::Null;
         q.route_pending["sent_arm_ns"] = Value::Null;
+        if session {
+            r.send_started_ns = clock_ns();
+            q.route_pending["send_started_arm_ns"] = json!(r.send_started_ns.to_string());
+            r.ticket = shared.transport.offer(q.route_pending.clone());
+            if r.ticket.is_some() {
+                r.sent_ns = clock_ns();
+                q.route_pending["sent_arm_ns"] = json!(r.sent_ns.to_string());
+                if r.trace {
+                    trace_control("route_sent", ||json!([generation,version,epoch,position,id,r.attempt]));
+                }
+            }
+        }
     }
+    if let Some(ticket) = r.ticket {
+        if let Some(ack) = shared.transport.take_ack(ticket) {
+            r.input.extend_from_slice(ack.as_bytes());
+            r.input.push(b'\n');
+        }
+    } else {
     let Some(stream) = &mut r.stream else { return Ok(None) };
     if r.written < r.out.len() {
         if r.send_started_ns == 0 {
@@ -1309,6 +1334,7 @@ fn acknowledge(
         Ok(n) => r.input.extend_from_slice(&data[..n]),
         Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => return Ok(None),
         Err(_) => { r.stream = None; return Ok(None); }
+    }
     }
     if r.input.len() > 512 {
         return Err("route ACK length".into());
@@ -3074,7 +3100,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     let rf_bounds = generated::scan_rf_bounds()?;
     let rf_guard = guard_info[114] == 1;
     let view_modes: &[u32] = if obn5 { &[0,128,256,512,1024,2048,4096] } else if stream002 { &[0,512,1024,2048] } else { &[512,1024,2048] };
-    let capabilities = json!({"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
+    let capabilities = json!({"control_session":1,"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
         "view_egress":std::env::var("OBS_VIEW_LEGACY_BATCH").as_deref()!=Ok("1"),
         "spectrum_detector":obn5,"analysis_scan_ranges":true,
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
@@ -3117,6 +3143,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         wake: Condvar::new(),
         switch: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
+        transport: session::Transport::new(),
     });
     let acquisition = std::thread::spawn({
         let shared = shared.clone();
@@ -3141,6 +3168,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     });
     let app = Router::new()
         .route("/api/system/control", get(status).post(submit))
+        .route("/api/system/control/session", get(session::upgrade))
         .route(
             "/api/system/field",
             get(crate::field1_control::get).post(crate::field1_control::post),
