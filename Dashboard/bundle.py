@@ -10,8 +10,9 @@ transpiled and minified at build time via esbuild -- unlike the dev-mode
 Usage:
   python3 bundle.py > output.html
   python3 bundle.py /path/to/output.html
+  python3 bundle.py /path/to/output.html /path/to/zefir-logo.txt
 """
-import os, sys, subprocess
+import json, os, sys, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ESBUILD = os.path.join(HERE, 'node_modules', '.bin', 'esbuild')
@@ -98,15 +99,21 @@ def read(rel):
                      "const MQTT_DEV_HOST = null", src)
     return src
 
+brand_logo = None
+if len(sys.argv) > 2:
+    with open(sys.argv[2], encoding='ascii') as logo_file:
+        brand_logo = logo_file.read().rstrip()
+title = 'ZEFIR Dashboard' if brand_logo else 'Tezuka Dashboard'
+
 out = []
 
-out.append('''\
+out.append(f'''\
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tezuka Dashboard</title>
+<title>{title}</title>
 <link rel="icon" href="data:,">
 <style>
 ''')
@@ -119,6 +126,9 @@ for rel, url in VENDOR:
     out.append('\n</script>\n')
 
 out.append('</head>\n<body>\n<div id="root"></div>\n')
+if brand_logo:
+    logo_json = json.dumps(brand_logo).replace('<', '\\u003c')
+    out.append(f'<script>window.zefirLogo = {logo_json};</script>\n')
 
 for kind, fname in SOURCES:
     content = read(fname)

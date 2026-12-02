@@ -554,7 +554,7 @@ function DATVObs({ d, callsign }) {
 // ---- Versions -------------------------------------------------------------
 function Versions({ ver }) {
   const rows = [
-    ["Tezuka", ver.tezuka, "Application firmware", "ok"],
+    ["Firmware", ver.tezuka, "Application firmware", "ok"],
     ["Linux kernel", ver.linux, "armv7l GNU/Linux · 2 cores", "ok"],
     ["U-Boot", ver.uboot, "Bootloader", "ok"],
     ["FPGA bitstream", ver.fpga, "AD9363 RF fabric", "ok"],

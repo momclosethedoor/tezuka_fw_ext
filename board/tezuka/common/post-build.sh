@@ -33,6 +33,18 @@ except: pass
 " 2>/dev/null)
 FPGA_VERS=$(cat "${BOARD_DIR}/../${_board}/bitstream/maia-iio/bit.txt" 2>/dev/null || echo "")
 
+# S40network and S45msd fill in the device fields in this static page at boot.
+# Use the same template for the initial image on the USB drive.
+install -D -m 0644 "${BOARD_DIR}/msd/index.html" "${TARGET_DIR}/root/info.html"
+set -- "${TARGET_DIR}/root/index.html"
+if [ "${_board}" = nano ]; then
+	brand="${BOARD_DIR}/../nano/brand.txt"
+	python3 "${BOARD_DIR}/../nano/brand-landing.py" "$brand" \
+		"${TARGET_DIR}/root/info.html" "${TARGET_DIR}/etc/motd.plain"
+	cp "${TARGET_DIR}/root/info.html" "${BINARIES_DIR}/msd/index.html"
+	set -- "$@" "$brand"
+fi
+
 {
 	echo "device-fw tezuka-${FW_VERSION}"
 	echo "uboot ${UBOOT_VERS}"
@@ -81,10 +93,9 @@ ${INSTALL} -D -m 0644 "${BOARD_DIR}/msd/img/"* "${TARGET_DIR}/root/img/"
 # is opened offline from a mounted USB drive with no path back to this
 # device's MQTT broker — the live Dashboard's auto-connect would just throw
 # on an empty-host WebSocket URL and render nothing.
-${INSTALL} -D -m 0644 "${BOARD_DIR}/msd/index.html" "${TARGET_DIR}/root/info.html"
 # Dashboard is now the served root page ("/"), replacing the old static
 # landing page that used to link out to it from dash/index.html.
-python3 "${BOARD_DIR}/../../../Dashboard/bundle.py" "${TARGET_DIR}/root/index.html"
+python3 "${BOARD_DIR}/../../../Dashboard/bundle.py" "$@"
 
 ln -sf ../../wpa_supplicant/ifupdown.sh "${TARGET_DIR}/etc/network/if-up.d/wpasupplicant"
 ln -sf ../../wpa_supplicant/ifupdown.sh "${TARGET_DIR}/etc/network/if-down.d/wpasupplicant"

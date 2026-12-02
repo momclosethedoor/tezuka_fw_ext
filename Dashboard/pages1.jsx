@@ -191,7 +191,7 @@ function Dashboard({ d, ver }) {
           <div className="device-strip">
             <div className="ds-item"><Icon name="chip" size={18} /><div><span>Model</span><b className="mono">{ver.model}</b></div></div>
             <div className="ds-item"><Icon name="clock" size={18} /><div><span>Uptime</span><b className="mono">{fmtUptime(d.uptime)}</b></div></div>
-            <div className="ds-item"><Icon name="wave" size={18} /><div><span>Tezuka core</span><b className="mono">{ver.tezuka}</b></div></div>
+            <div className="ds-item"><Icon name="wave" size={18} /><div><span>Firmware</span><b className="mono">{ver.tezuka}</b></div></div>
             <div className="ds-item"><span className={`conn ${d.mqtt ? "up" : "down"}`} /><div><span>MQTT broker</span><b className="mono">{d.mqtt ? `connected · ${d.mqttHost}` : "offline"}</b></div></div>
           </div>
         </Card>

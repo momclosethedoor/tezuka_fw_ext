@@ -63,6 +63,7 @@ def rootfs_files(raw):
             return result
         if name.startswith(('usr/libexec/zefir/', 'etc/init.d/S60')) or name in (
             'usr/bin/maia-delivery', 'usr/sbin/goofy_lease.sh', 'usr/lib/goofy/video-ready.sh', 'opt/vfat.img',
+            'root/info.html', 'root/index.html', 'etc/motd.plain',
         ):
             result[name] = (values[1], raw[pos:pos + values[6]])
         pos = aligned(pos + values[6])
@@ -94,7 +95,7 @@ def main(images, agent):
         if node.startswith('/configurations/config@') and name == 'fpga':
             assert value == b'fpga@1\0'
     assert hashlib.sha256(tree['/images/fpga@1', 'data']).hexdigest() == (
-        '8f44b0357cfce3ba1e1056e51b3c88651b56e8822639ef675f87fcb3f33750ec')
+        'd844e7963fd0cf8b7125605f72727a0e139c69a47260f81b435d826fc55e7d6c')
     dt = fdt(tree['/images/fdt@1', 'data'])
     assert dt['/memory', 'reg'] == bytes.fromhex('0000000020000000')
     partitions = {node.split('@')[-1]: struct.unpack('>II', value)
@@ -132,11 +133,14 @@ def main(images, agent):
     assert b'video_packing: true' in init
     assert b'field_video: ($host + ":18009")' in init
     verify_label(files['opt/vfat.img'][1])
+    assert b'<title>ZEFIR' in files['root/info.html'][1]
+    assert b'<title>ZEFIR Dashboard</title>' in files['root/index.html'][1]
+    assert b'ZEFIR firmware #BUILD#' in files['etc/motd.plain'][1]
 
     boot = frm(images / 'boot.frm', 0x100000 + 0x20000 + 1024 + 33)
     assert len(boot[:-0x20000 - 1024]) <= 0x100000
     assert boot[:-0x20000 - 1024] == (images / 'boot.dfu').read_bytes()[:-16]
-    print('Verified Nano FIT, OBN5 r2, ARM runtime, USB label and QSPI layout.')
+    print('Verified Nano FIT, OBN5 r2 HSYNC, ARM runtime, ZEFIR branding and QSPI layout.')
 
 
 if __name__ == '__main__':

@@ -199,7 +199,7 @@ jobs:
         with:
           name: obs007c-main-agent
           path: zefir-arm
-          run-id: 46084602519
+          run-id: 46776476423
           github-token: ${{ github.token }}
 
       - uses: actions/download-artifact@v8
@@ -217,7 +217,7 @@ jobs:
           (cd zefir-arm && sha256sum -c SHA256SUMS)
           if [[ "$BUILD_SPUR_AGENT" != true ]]; then
             (cd zefir-arm && printf '%s\n' \
-              '45c63996541abe83a7fb1e638bdf2b911fbba0dbcfc76cc31aff6c31f01c1e80  maia-httpd' \
+              'ed0bf590fa6ea456405fa8374f883d7861cdf77df743fa472241528a7d5e1a30  maia-httpd' \
               '45d809ecb4d4d92f0a801ea75e632e07a933675bdeae9e8f490243958f2a0fa6  obs-ffm1-iio' | sha256sum -c -)
           fi
           overlay=board/tezuka/nano/overlay_goofy

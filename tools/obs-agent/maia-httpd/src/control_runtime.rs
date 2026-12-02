@@ -8,6 +8,7 @@ mod guard_take;
 mod loop_grid;
 mod mixer_math;
 mod plan_math;
+mod session;
 mod tx;
 mod video_egress;
 mod video_profile;
@@ -21,7 +22,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -229,6 +230,8 @@ struct Shared {
     wake: Condvar,
     switch: AtomicBool,
     shutdown: AtomicBool,
+    transport: session::Transport,
+    controller_ip: IpAddr,
 }
 
 fn int(v: &Value, k: &str, lo: u64, hi: u64) -> Result<u64> {
@@ -1184,6 +1187,7 @@ const ACK_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct Route {
     stream: Option<TcpStream>,
+    ticket: Option<u64>,
     key: (u64, u32, u64, u32, u32, u32),
     out: Vec<u8>,
     written: usize,
@@ -1248,6 +1252,7 @@ fn acknowledge(
         shared.inbox.lock().unwrap().route_pending = v;
         *route = Some(Route {
             stream: None,
+            ticket: None,
             key,
             out,
             written: 0,
@@ -1271,7 +1276,10 @@ fn acknowledge(
         r.send_started_ns = 0;
         r.sent_ns = 0;
         r.input.clear();
-        r.stream = TcpStream::connect_timeout(&c.route, Duration::from_millis(50)).ok();
+        let session = shared.transport.switched.load(Ordering::Acquire);
+        r.stream = if session { None } else {
+            TcpStream::connect_timeout(&c.route, Duration::from_millis(50)).ok()
+        };
         if let Some(stream) = &r.stream {
             stream.set_nonblocking(true).map_err(|e| e.to_string())?;
         }
@@ -1279,7 +1287,20 @@ fn acknowledge(
         q.route_pending["attempt"] = json!(r.attempt);
         q.route_pending["send_started_arm_ns"] = Value::Null;
         q.route_pending["sent_arm_ns"] = Value::Null;
+        if session {
+            r.send_started_ns = clock_ns();
+            q.route_pending["send_started_arm_ns"] = json!(r.send_started_ns.to_string());
+            r.ticket = shared.transport.offer(q.route_pending.clone());
+        }
     }
+    let mut ack_read_ns = None;
+    if let Some(ticket) = r.ticket {
+        if let Some((ack, received_ns)) = shared.transport.take_ack(ticket) {
+            r.input.extend_from_slice(ack.as_bytes());
+            r.input.push(b'\n');
+            ack_read_ns = Some(received_ns);
+        }
+    } else {
     let Some(stream) = &mut r.stream else { return Ok(None) };
     if r.written < r.out.len() {
         if r.send_started_ns == 0 {
@@ -1310,6 +1331,7 @@ fn acknowledge(
         Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => return Ok(None),
         Err(_) => { r.stream = None; return Ok(None); }
     }
+    }
     if r.input.len() > 512 {
         return Err("route ACK length".into());
     }
@@ -1332,6 +1354,9 @@ fn acknowledge(
             }
             let mut q = shared.inbox.lock().unwrap();
             let mut done = std::mem::take(&mut q.route_pending);
+            if let Some(received_ns) = ack_read_ns {
+                done["ack_read_arm_ns"] = json!(received_ns.to_string());
+            }
             done["ack_arm_ns"] = json!(clock_ns().to_string());
             done["detected_arm_ns"] = json!(r.detected_ns.to_string());
             q.route_last = done;
@@ -3074,7 +3099,12 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     let rf_bounds = generated::scan_rf_bounds()?;
     let rf_guard = guard_info[114] == 1;
     let view_modes: &[u32] = if obn5 { &[0,128,256,512,1024,2048,4096] } else if stream002 { &[0,512,1024,2048] } else { &[512,1024,2048] };
-    let capabilities = json!({"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
+    let control_port = if listen.port() == 0 { 0 } else {
+        listen.port().checked_add(1).ok_or_else(|| anyhow!("control TCP port exceeds 65535"))?
+    };
+    let control_listener = tokio::net::TcpListener::bind(SocketAddr::new(listen.ip(), control_port)).await?;
+    let control_port = control_listener.local_addr()?.port();
+    let mut capabilities = json!({"control_session":2,"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
         "view_egress":std::env::var("OBS_VIEW_LEGACY_BATCH").as_deref()!=Ok("1"),
         "spectrum_detector":obn5,"analysis_scan_ranges":true,
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
@@ -3092,6 +3122,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "xtg1":guard_info[117]==XTG1,"xtg1_opt_in":xtg1.is_some(),"visit_ack_version":4,
         "mixer_threshold_hz":threshold,"mixer_input_multiplier":mult,"scan_rf_bounds_hz":rf_bounds,
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
+    capabilities["control_tcp_port"] = json!(control_port);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     unsafe {
         libc::signal(
@@ -3117,6 +3148,8 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         wake: Condvar::new(),
         switch: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
+        transport: session::Transport::new(),
+        controller_ip: c.route.ip(),
     });
     let acquisition = std::thread::spawn({
         let shared = shared.clone();
@@ -3139,6 +3172,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
             result
         }
     });
+    let control_pipe = tokio::spawn(session::serve(control_listener, shared.clone()));
     let app = Router::new()
         .route("/api/system/control", get(status).post(submit))
         .route(
@@ -3159,6 +3193,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     acquisition
         .join()
         .map_err(|_| anyhow!("control worker panic"))??;
+    control_pipe.await??;
     served?;
     Ok(())
 }
