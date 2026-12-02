@@ -3104,7 +3104,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     };
     let control_listener = tokio::net::TcpListener::bind(SocketAddr::new(listen.ip(), control_port)).await?;
     let control_port = control_listener.local_addr()?.port();
-    let capabilities = json!({"control_session":2,"control_tcp_port":control_port,"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
+    let mut capabilities = json!({"control_session":2,"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
         "view_egress":std::env::var("OBS_VIEW_LEGACY_BATCH").as_deref()!=Ok("1"),
         "spectrum_detector":obn5,"analysis_scan_ranges":true,
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
@@ -3122,6 +3122,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "xtg1":guard_info[117]==XTG1,"xtg1_opt_in":xtg1.is_some(),"visit_ack_version":4,
         "mixer_threshold_hz":threshold,"mixer_input_multiplier":mult,"scan_rf_bounds_hz":rf_bounds,
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
+    capabilities["control_tcp_port"] = json!(control_port);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     unsafe {
         libc::signal(
