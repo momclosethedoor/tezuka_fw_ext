@@ -1293,10 +1293,12 @@ fn acknowledge(
             r.ticket = shared.transport.offer(q.route_pending.clone());
         }
     }
+    let mut ack_read_ns = None;
     if let Some(ticket) = r.ticket {
-        if let Some(ack) = shared.transport.take_ack(ticket) {
+        if let Some((ack, received_ns)) = shared.transport.take_ack(ticket) {
             r.input.extend_from_slice(ack.as_bytes());
             r.input.push(b'\n');
+            ack_read_ns = Some(received_ns);
         }
     } else {
     let Some(stream) = &mut r.stream else { return Ok(None) };
@@ -1352,6 +1354,9 @@ fn acknowledge(
             }
             let mut q = shared.inbox.lock().unwrap();
             let mut done = std::mem::take(&mut q.route_pending);
+            if let Some(received_ns) = ack_read_ns {
+                done["ack_read_arm_ns"] = json!(received_ns.to_string());
+            }
             done["ack_arm_ns"] = json!(clock_ns().to_string());
             done["detected_arm_ns"] = json!(r.detected_ns.to_string());
             q.route_last = done;
@@ -3094,7 +3099,12 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     let rf_bounds = generated::scan_rf_bounds()?;
     let rf_guard = guard_info[114] == 1;
     let view_modes: &[u32] = if obn5 { &[0,128,256,512,1024,2048,4096] } else if stream002 { &[0,512,1024,2048] } else { &[512,1024,2048] };
-    let capabilities = json!({"control_session":1,"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
+    let control_port = if listen.port() == 0 { 0 } else {
+        listen.port().checked_add(1).ok_or_else(|| anyhow!("control TCP port exceeds 65535"))?
+    };
+    let control_listener = tokio::net::TcpListener::bind(SocketAddr::new(listen.ip(), control_port)).await?;
+    let control_port = control_listener.local_addr()?.port();
+    let capabilities = json!({"control_session":2,"control_tcp_port":control_port,"tx_on":manual,"scan_gain":true,"view_bins":view_modes,"view_delivery_reads_full":obn3&&!c.bench_obn3_view_only,
         "view_egress":std::env::var("OBS_VIEW_LEGACY_BATCH").as_deref()!=Ok("1"),
         "spectrum_detector":obn5,"analysis_scan_ranges":true,
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
@@ -3161,15 +3171,15 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
             result
         }
     });
+    let control_pipe = tokio::spawn(session::serve(control_listener, shared.clone()));
     let app = Router::new()
         .route("/api/system/control", get(status).post(submit))
-        .route("/api/system/control/session", get(session::upgrade))
         .route(
             "/api/system/field",
             get(crate::field1_control::get).post(crate::field1_control::post),
         )
         .with_state(shared.clone());
-    let served = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             while !STOP_RUNTIME.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3182,6 +3192,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     acquisition
         .join()
         .map_err(|_| anyhow!("control worker panic"))??;
+    control_pipe.await??;
     served?;
     Ok(())
 }

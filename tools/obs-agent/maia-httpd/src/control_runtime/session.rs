@@ -1,21 +1,23 @@
 use super::{Shared, StatusQuery, clock_ns, status, submit, tx, STOP_RUNTIME};
-use axum::{
-    Json,
-    extract::{ConnectInfo, Query, State, ws::{Message, WebSocket, WebSocketUpgrade}},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use axum::{Json, extract::{Query, State}};
+use bytes::BytesMut;
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
-    net::SocketAddr,
     os::unix::fs::OpenOptionsExt,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
+
+const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Pending {
@@ -28,7 +30,7 @@ struct Owner {
     connected: bool,
     serial: u64,
     ticket: Option<u64>,
-    ack: Option<String>,
+    ack: Option<(String, u64)>,
 }
 
 pub(super) struct Transport {
@@ -74,14 +76,14 @@ impl Transport {
         Some(ticket)
     }
 
-    fn reply(&self, ticket: u64, ack: &str) {
+    fn reply(&self, ticket: u64, ack: &str, received_ns: u64) {
         let mut owner = self.owner.lock().unwrap();
         if owner.ticket == Some(ticket) && ack.len() <= 256 && ack.is_ascii() {
-            owner.ack = Some(ack.to_owned());
+            owner.ack = Some((ack.to_owned(), received_ns));
         }
     }
 
-    pub(super) fn take_ack(&self, ticket: u64) -> Option<String> {
+    pub(super) fn take_ack(&self, ticket: u64) -> Option<(String, u64)> {
         let mut owner = self.owner.lock().unwrap();
         if owner.ticket != Some(ticket) { return None; }
         owner.ack.take()
@@ -175,31 +177,62 @@ impl Drop for Lease {
     }
 }
 
-pub(super) async fn upgrade(
-    State(shared): State<Arc<Shared>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    if peer.ip() != shared.controller_ip {
-        return StatusCode::FORBIDDEN.into_response();
+pub(super) async fn serve(listener: TcpListener, shared: Arc<Shared>) -> std::io::Result<()> {
+    let mut shutdown = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = shutdown.tick() => {
+                if STOP_RUNTIME.load(Ordering::Acquire) { return Ok(()); }
+            }
+            result = listener.accept() => {
+                let (mut socket, peer) = result?;
+                if peer.ip() != shared.controller_ip || socket.set_nodelay(true).is_err() {
+                    continue;
+                }
+                let Some(serial) = shared.transport.claim() else { continue };
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    run(&mut socket, &shared, serial).await;
+                    shared.transport.close();
+                });
+            }
+        }
     }
-    ws.max_message_size(1024 * 1024).max_frame_size(1024 * 1024)
-        .on_upgrade(move |mut ws| async move {
-            let Some(serial) = shared.transport.claim() else { return };
-            run(&mut ws, &shared, serial).await;
-            shared.transport.close();
-        })
 }
 
-async fn send(ws: &mut WebSocket, value: Value) -> bool {
-    tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(value.to_string().into())))
+async fn send(socket: &mut TcpStream, value: Value) -> bool {
+    let mut frame = vec![0; 4];
+    if serde_json::to_writer(&mut frame, &value).is_err() || frame.len() - 4 > MAX_RESPONSE {
+        return false;
+    }
+    let length = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&length.to_le_bytes());
+    tokio::time::timeout(Duration::from_secs(1), socket.write_all(&frame))
         .await.is_ok_and(|r| r.is_ok())
 }
 
-async fn run(ws: &mut WebSocket, shared: &Arc<Shared>, serial: u64) {
+// read_buf can be cancelled by route readiness without discarding bytes
+// already received from the TCP stream.
+async fn receive(socket: &mut TcpStream, buffer: &mut BytesMut) -> Option<(u64, Value)> {
+    loop {
+        if buffer.len() >= 4 {
+            let length = u32::from_le_bytes(buffer[..4].try_into().unwrap()) as usize;
+            if !(1..=MAX_REQUEST).contains(&length) { return None; }
+            if buffer.len() >= length + 4 {
+                let received_ns = clock_ns();
+                let frame = buffer.split_to(length + 4);
+                return serde_json::from_slice(&frame[4..]).ok().map(|value| (received_ns, value));
+            }
+        }
+        if socket.read_buf(buffer).await.ok()? == 0 { return None; }
+    }
+}
+
+async fn run(socket: &mut TcpStream, shared: &Arc<Shared>, serial: u64) {
     let mut routes = shared.transport.route.subscribe();
     routes.mark_changed();
     let mut lease = None;
+    let mut input = BytesMut::with_capacity(4096);
     let mut shutdown = tokio::time::interval(Duration::from_secs(1));
     loop {
         let outgoing = tokio::select! {
@@ -211,7 +244,7 @@ async fn run(ws: &mut WebSocket, shared: &Arc<Shared>, serial: u64) {
                 if changed.is_err() { break; }
                 let event = routes.borrow_and_update().clone();
                 let Some(event) = event else { continue };
-                if !send(ws, json!({"op":"route", "ticket":event.ticket, "event":event.event})).await { break; }
+                if !send(socket, json!({"op":"route", "ticket":event.ticket, "event":event.event})).await { break; }
                 let mut inbox = shared.inbox.lock().unwrap();
                 let pending = &mut inbox.route_pending;
                 if pending["detected_arm_ns"] == event.event["detected_arm_ns"]
@@ -220,17 +253,12 @@ async fn run(ws: &mut WebSocket, shared: &Arc<Shared>, serial: u64) {
                 }
                 continue;
             }
-            message = ws.recv() => {
-                let request = match message {
-                    Some(Ok(Message::Text(text))) => serde_json::from_str::<Value>(text.as_str()),
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => continue,
-                };
-                let Ok(request) = request else { break };
+            message = receive(socket, &mut input) => {
+                let Some((received_ns, request)) = message else { break };
                 match request["op"].as_str() {
                     Some("ack") => {
                         if let (Some(ticket), Some(line)) = (request["ticket"].as_u64(), request["line"].as_str()) {
-                            shared.transport.reply(ticket, line);
+                            shared.transport.reply(ticket, line, received_ns);
                         }
                         continue;
                     }
@@ -256,6 +284,6 @@ async fn run(ws: &mut WebSocket, shared: &Arc<Shared>, serial: u64) {
                 }
             }
         };
-        if !send(ws, outgoing).await { break; }
+        if !send(socket, outgoing).await { break; }
     }
 }
