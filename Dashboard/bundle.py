@@ -101,8 +101,8 @@ def read(rel):
 
 brand_logo = None
 if len(sys.argv) > 2:
-    with open(sys.argv[2], encoding='ascii') as logo_file:
-        brand_logo = logo_file.read().rstrip()
+    with open(sys.argv[2], encoding='utf-8') as logo_file:
+        brand_logo = logo_file.read().rstrip('\n')
 title = 'ZEFIR Dashboard' if brand_logo else 'Tezuka Dashboard'
 
 out = []

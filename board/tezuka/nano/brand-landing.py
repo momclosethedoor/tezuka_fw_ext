@@ -5,7 +5,7 @@ import sys
 
 
 def main(logo_path, landing_path, motd_path):
-    logo = logo_path.read_text(encoding="ascii").rstrip()
+    logo = logo_path.read_text(encoding="utf-8").rstrip("\n")
     landing = landing_path.read_text(encoding="utf-8")
     landing = landing.replace("<title>Tezuka", "<title>ZEFIR", 1)
     landing = landing.replace(
@@ -23,7 +23,7 @@ def main(logo_path, landing_path, motd_path):
     if not replaced:
         raise ValueError("Missing logo in Nano USB landing page template")
     landing_path.write_text(landing, encoding="utf-8")
-    motd_path.write_text(f"{logo}\n\nZEFIR firmware #BUILD#\n", encoding="ascii")
+    motd_path.write_text(f"{logo}\n\nZEFIR firmware #BUILD#\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
