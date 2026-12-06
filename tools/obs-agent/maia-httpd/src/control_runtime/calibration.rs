@@ -16,6 +16,8 @@ pub(super) struct Cache {
     keep_tx: BTreeSet<u64>,
     compiled: Option<CompiledPlan>,
     fixed_profiles: bool,
+    default_bank: bool,
+    default_ready: bool,
 }
 
 #[derive(Clone)]
@@ -103,7 +105,8 @@ impl Cache {
             && self.keep_tx.iter().all(|key| self.tx.contains_key(key)))
     }
 
-    pub fn catalog(&self, state: &Value, shared: &Shared) -> Result<(Self, Value)> {
+    pub fn catalog(&self, state: &Value, shared: &Shared,
+                   config: Option<&fastlock_defaults::Config>, refresh: bool) -> Result<(Self, Value)> {
         let start = Instant::now();
         let cpu_start = cpu_ns()?;
         let bands = parse_antenna_bands(&state["scan"]["antenna_bands"])?;
@@ -123,7 +126,7 @@ impl Cache {
         full["alternative"] = Value::Null;
         full["scan"].as_object_mut().unwrap().remove("recalibrate");
         let profile_ranges = if fixed_profiles { vec![[scan_min, scan_max]] } else { union.clone() };
-        if fixed_profiles && self.fixed_profiles {
+        if config.is_none() && fixed_profiles && self.fixed_profiles {
             ensure!(self.fixed_profiles_ready()? && self.mixer == full["scan"]["mixer"],
                 "antenna update requires the calibrated RF profile bank");
             let mut next = self.clone();
@@ -149,15 +152,78 @@ impl Cache {
         } else {
             Vec::new()
         };
-        let tiles = generated::catalog_profiles(&full, &core, &grid)?;
+        let mut tiles = generated::catalog_profiles(&full, &core, &grid)?;
+        if config.is_some() {
+            let mut recipe_state = full.clone();
+            recipe_state["scan"]["antenna_bands"] = state["scan"]["antenna_bands"].clone();
+            if let Some(recipe) = generated::spur_tiles(&recipe_state)? {
+                tiles.extend(recipe);
+            }
+        }
         let mut cache = Self {
             snapshot: self.snapshot.clone(),
             rx: self.rx.clone(),
             tx: self.tx.clone(),
             fixed_profiles,
+            default_bank: config.is_some(),
             ..Self::default()
         };
-        let (_, desc) = cache.prepare_tiles(&full,shared,tiles,None,start,cpu_start,true)?;
+        let (preparation, default_status) = if let Some(config) = config {
+            let (rx, tx) = profile_keys(tiles.iter());
+            if refresh {
+                cache.rx.clear();
+                cache.tx.clear();
+                let signature = snapshot()?;
+                let (_, desc) = cache.prepare_tiles(&full,shared,tiles,None,start,cpu_start,true)?;
+                ensure!(!shared.switch.load(Ordering::Acquire) && signature==snapshot()?,
+                    "radio changed during default fastlock calibration");
+                let conditions = fastlock_defaults::Conditions::read(signature)?;
+                let bank = fastlock_defaults::BankFile::new(conditions,cache.rx.clone(),cache.tx.clone())?;
+                let current = fastlock_defaults::Conditions::read(snapshot()?)?;
+                ensure!(bank.compatible(&current), "radio changed before saving default fastlock");
+                let bank = config.save(bank)?;
+                cache.default_ready = true;
+                (desc["preparation"].clone(),bank.status(config,&current,"ready",Vec::new()))
+            } else {
+                cache.rx.clear();
+                cache.tx.clear();
+                let loaded = (|| -> Result<_> {
+                    cache.snapshot = snapshot()?;
+                    Ok((fastlock_defaults::Conditions::read(cache.snapshot.clone())?,config.load()?))
+                })();
+                let status = match loaded {
+                    Ok((current, Some(bank))) => {
+                        let missing_rx = rx.iter().filter(|key| !bank.rx.contains_key(*key)).count();
+                        let missing_tx = tx.iter().filter(|key| !bank.tx.contains_key(*key)).count();
+                        let mut warnings = Vec::new();
+                        if missing_rx+missing_tx>0 {
+                            warnings.push(json!({"code":"profiles_missing","rx":missing_rx,"tx":missing_tx}));
+                        }
+                        cache.default_ready = bank.compatible(&current) && missing_rx+missing_tx==0;
+                        let state = if cache.default_ready {"ready"} else {"incompatible"};
+                        let status = bank.status(config,&current,state,warnings);
+                        if cache.default_ready {
+                            cache.rx = bank.rx;
+                            cache.tx = bank.tx;
+                        }
+                        status
+                    }
+                    Ok((_,None)) => json!({"state":"missing","warnings":[{"code":"bank_missing"}]}),
+                    Err(error) => json!({"state":"unavailable","warnings":[
+                        {"code":"bank_unavailable","detail":format!("{error:#}")}]}),
+                };
+                let preparation = json!({"planner_version":2,"math_us":start.elapsed().as_micros() as u64,
+                    "prepare_us":0,"rx_calibrated":0,"tx_calibrated":0,
+                    "rx_required":rx.len(),"tx_required":tx.len(),"rx_catalog_count":cache.rx.len(),
+                    "rx_cached":if cache.default_ready {rx.len()} else {0},
+                    "tx_cached":if cache.default_ready {tx.len()} else {0},
+                    "profile_bank_reused":cache.default_ready});
+                (preparation,status)
+            }
+        } else {
+            let (_, desc) = cache.prepare_tiles(&full,shared,tiles,None,start,cpu_start,true)?;
+            (desc["preparation"].clone(),Value::Null)
+        };
         cache.core = core;
         cache.grid = grid;
         cache.bands = state["scan"]["antenna_bands"].clone();
@@ -165,12 +231,16 @@ impl Cache {
         cache.keep_rx = cache.rx.keys().copied().collect();
         cache.keep_tx = cache.tx.keys().copied().collect();
         let info = json!({"rf_intervals_hz":union,"profile_bounds_hz":profile_ranges,"primary_tiles":cache.core.len(),
-            "preparation":desc["preparation"],"rx_bandwidth_hz":attr("in_voltage_rf_bandwidth")?.parse::<u64>()?,
+            "preparation":preparation,"default_fastlock":default_status,
+            "rx_bandwidth_hz":attr("in_voltage_rf_bandwidth")?.parse::<u64>()?,
             "tx_powerdown":attr("out_altvoltage1_TX_LO_powerdown")?.parse::<u32>()?});
         Ok((cache,info))
     }
 
     fn tiles(&self, pending: &Value) -> Result<Vec<generated::Tile>> {
+        if let Some(tiles) = generated::spur_tiles(pending)? {
+            return Ok(tiles);
+        }
         let scan = &pending["scan"];
         let ranges = scan["ranges"].as_array().ok_or_else(|| anyhow!("ranges"))?;
         ensure!(ranges.iter().filter(|r| r["enabled"]==true).all(|r| r["tx_slot"].is_null()),
@@ -226,10 +296,14 @@ impl Cache {
     }
 
     pub fn prepare(&mut self, pending: &Value, shared: &Shared) -> Result<(Vec<u8>, Value)> {
+        if self.default_bank {
+            ensure!(self.default_ready && snapshot()?==self.snapshot && pending["scan"]["recalibrate"] != true,
+                "default fastlock bank requires calibration from settings");
+        }
         let refreshed;
-        let pending = if self.fixed_profiles
+        let pending = if !self.default_bank && self.fixed_profiles
             && (pending["scan"]["recalibrate"] == true || !self.fixed_profiles_ready()?) {
-            let (next, _) = Self::default().catalog(pending, shared)?;
+            let (next, _) = Self::default().catalog(pending, shared,None,false)?;
             *self = next;
             refreshed = {
                 let mut state = pending.clone();
@@ -307,11 +381,7 @@ impl Cache {
                 "row99 cannot gate TX per visit within one active map; unapplied RF intervals {requested:?}"
             );
         }
-        let joined = || tiles.iter().chain(next.iter().flat_map(|(_,tiles)| tiles));
-        let rx_keys = joined().map(|v| v.rx).collect::<BTreeSet<_>>();
-        let tx_keys = joined()
-            .filter_map(|v| v.tx.map(|t| t.pll as u64))
-            .collect::<BTreeSet<_>>();
+        let (rx_keys,tx_keys) = profile_keys(tiles.iter().chain(next.iter().flat_map(|(_,tiles)| tiles)));
         ensure!(
             tiles.len() <= 65535 && rx_keys.len() <= 65535 && (catalog_only || tx_keys.len() <= 8),
             "row99 needs {} visits, {} RX and {} TX; capacities 65535/65535/8",
@@ -342,7 +412,7 @@ impl Cache {
         );
         let rx_missing = rx_keys.iter().filter(|key| !self.rx.contains_key(*key)).count();
         let tx_missing = tx_keys.iter().filter(|key| !self.tx.contains_key(*key)).count();
-        {
+        if rx_missing+tx_missing>0 {
             let mut inbox = shared.inbox.lock().unwrap();
             inbox.phase = "calibrating";
             inbox.operation = json!({"kind":"calibration","profiles_done":0,
@@ -405,6 +475,16 @@ impl Cache {
             "cache_invalidation":invalidation,"compiled_cache_hit":false});
         Ok((bytes, desc))
     }
+}
+
+fn profile_keys<'a>(tiles: impl IntoIterator<Item=&'a generated::Tile>) -> (BTreeSet<u64>,BTreeSet<u64>) {
+    let mut rx = BTreeSet::new();
+    let mut tx = BTreeSet::new();
+    for tile in tiles {
+        rx.insert(tile.rx);
+        tx.extend(tile.recall_pll().map(|pll| pll as u64));
+    }
+    (rx,tx)
 }
 
 fn cpu_ns() -> Result<u64> {

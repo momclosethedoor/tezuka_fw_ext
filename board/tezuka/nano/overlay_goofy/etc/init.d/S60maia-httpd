@@ -32,7 +32,12 @@ prepare_radio() {
         sh ./guard-rebind.sh
     fi
     test "$(basename "$(readlink /sys/bus/spi/devices/spi0.0/driver)")" = ad9361-obs006d
-    sh ./calibrate.sh >"$run_dir/profiles.txt"
+    if jq -e '.fastlock_defaults != null' "$payload/owner.json" >/dev/null; then
+        echo 0 > /sys/kernel/debug/iio/iio:device0/adi,rx-fastlock-pincontrol-enable
+        echo 0 > /sys/kernel/debug/iio/iio:device0/adi,tx-fastlock-pincontrol-enable
+    else
+        sh ./calibrate.sh >"$run_dir/profiles.txt"
+    fi
     sh ./ddc4.sh
     devmem 0x7c460284 32 0
     test "$(devmem 0x7c460284)" = 0x00000000

@@ -1,0 +1,201 @@
+//! Board-local default bank. Refresh only on an explicit settings command.
+use super::{attr, calibration::Bank};
+use anyhow::{Context, Result, ensure};
+use aws_lc_rs::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const FORMAT: u32 = 1;
+const MAX_FILE_BYTES: u64 = 512 * 1024;
+const PLL_MODULUS: u64 = 8_388_593;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Config {
+    path: PathBuf,
+    temperature_warning_milli_c: u32,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Radio {
+    board_id: String,
+    kernel: String,
+    driver: PathBuf,
+    iio: Vec<String>,
+    refclk_hz: [u64; 2],
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Conditions {
+    radio: Radio,
+    temperature_milli_c: Option<i32>,
+}
+
+impl Conditions {
+    pub(super) fn read(iio: Vec<String>) -> Result<Self> {
+        let board_id = fs::read_to_string("/mnt/jffs2/serial.txt")?.trim().to_owned();
+        ensure!(!board_id.is_empty(), "missing board serial");
+        let clocks = fs::read_to_string("/sys/kernel/debug/clk/clk_summary")?;
+        let rate = |name| -> Result<u64> {
+            let word = clocks.lines().filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next()? == name).then(|| fields.nth(3)).flatten()
+            }).next().context("missing synthesizer reference clock")?;
+            Ok(word.parse()?)
+        };
+        let refclk_hz = [rate("spi0.0-rx_refclk")?, rate("spi0.0-tx_refclk")?];
+        ensure!(refclk_hz.iter().all(|hz| (1_000_000..=100_000_000).contains(hz)), "invalid reference clock");
+        Ok(Self {
+            radio: Radio {
+                board_id,
+                kernel: fs::read_to_string("/proc/sys/kernel/osrelease")?.trim().to_owned(),
+                driver: fs::read_link("/sys/bus/spi/devices/spi0.0/driver")?,
+                iio,
+                refclk_hz,
+            },
+            temperature_milli_c: attr("in_temp0_input").ok().and_then(|value| value.parse().ok()),
+        })
+    }
+
+    fn warnings(&self, current: &Self, threshold: u32) -> Vec<Value> {
+        let mut warnings = Vec::new();
+        if self.radio != current.radio {
+            warnings.push(json!({"code":"radio_configuration_changed",
+                "board_changed":self.radio.board_id!=current.radio.board_id,
+                "driver_changed":self.radio.driver!=current.radio.driver || self.radio.kernel!=current.radio.kernel,
+                "iio_changed":self.radio.iio!=current.radio.iio,
+                "reference_clock_changed":self.radio.refclk_hz!=current.radio.refclk_hz}));
+        }
+        match (self.temperature_milli_c, current.temperature_milli_c) {
+            (Some(saved), Some(now)) if saved.abs_diff(now) >= threshold => warnings.push(json!({
+                "code":"temperature_deviation","delta_milli_c":saved.abs_diff(now),"limit_milli_c":threshold
+            })),
+            (None, _) | (_, None) => warnings.push(json!({"code":"temperature_unavailable"})),
+            _ => {}
+        }
+        warnings
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct BankFile {
+    format: u32,
+    saved_unix_s: u64,
+    conditions: Conditions,
+    pub rx: Bank,
+    pub tx: Bank,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    bank: BankFile,
+    sha256: String,
+}
+
+fn checksum(data: &BankFile) -> Result<String> {
+    let bytes = serde_json::to_vec(data)?;
+    Ok(digest(&SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn validate_profiles(bank: &Bank, reference: u64) -> Result<()> {
+    for (&requested, &(actual, bytes)) in bank {
+        let integer = u64::from(bytes[0]) | (u64::from(bytes[1] & 7) << 8);
+        let fraction = u64::from(bytes[2]) | (u64::from(bytes[3]) << 8) | (u64::from(bytes[4] & 127) << 16);
+        let rate = (reference * integer + reference * fraction / PLL_MODULUS) >> ((bytes[12] & 15) + 1);
+        ensure!((70_000_000..=6_000_000_000).contains(&requested)
+            && actual.abs_diff(requested) <= 10 && rate.abs_diff(actual) <= 2,
+            "invalid fastlock frequency words for {requested} Hz");
+    }
+    Ok(())
+}
+
+impl BankFile {
+    pub(super) fn new(conditions: Conditions, rx: Bank, tx: Bank) -> Result<Self> {
+        let saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        Ok(Self { format: FORMAT, saved_unix_s, conditions, rx, tx })
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.format==FORMAT && !self.rx.is_empty(), "unsupported or empty fastlock bank");
+        let [rx_ref,tx_ref] = self.conditions.radio.refclk_hz;
+        ensure!([rx_ref,tx_ref].into_iter().all(|hz| (1_000_000..=100_000_000).contains(&hz)),
+            "invalid saved reference clock");
+        validate_profiles(&self.rx,rx_ref)?;
+        validate_profiles(&self.tx,tx_ref)?;
+        Ok(())
+    }
+
+    pub(super) fn compatible(&self, current: &Conditions) -> bool {
+        self.conditions.radio == current.radio
+    }
+
+    pub(super) fn status(&self, config: &Config, current: &Conditions, status: &str,
+                         mut warnings: Vec<Value>) -> Value {
+        warnings.extend(self.conditions.warnings(current, config.temperature_warning_milli_c));
+        json!({"state":status,"warnings":warnings,"saved_unix_s":self.saved_unix_s,
+            "baseline_temperature_milli_c":self.conditions.temperature_milli_c,
+            "current_temperature_milli_c":current.temperature_milli_c,
+            "temperature_warning_milli_c":config.temperature_warning_milli_c,
+            "rx_profiles":self.rx.len(),"tx_profiles":self.tx.len()})
+    }
+}
+
+impl Config {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(self.path.is_absolute() && self.path.file_name().is_some()
+            && (1..=100_000).contains(&self.temperature_warning_milli_c), "invalid default fastlock settings");
+        Ok(())
+    }
+
+    fn check_storage(&self) -> Result<()> {
+        if self.path.starts_with("/mnt/jffs2") {
+            let mounts = fs::read_to_string("/proc/mounts")?;
+            ensure!(mounts.lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.nth(1)==Some("/mnt/jffs2") && fields.next()==Some("jffs2")
+            }), "persistent fastlock storage is not mounted");
+        }
+        Ok(())
+    }
+
+    pub(super) fn load(&self) -> Result<Option<BankFile>> {
+        self.check_storage()?;
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind()==ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut data = Vec::new();
+        file.take(MAX_FILE_BYTES+1).read_to_end(&mut data)?;
+        ensure!(data.len() as u64<=MAX_FILE_BYTES,"fastlock bank too large");
+        let envelope: Envelope = serde_json::from_slice(&data)?;
+        ensure!(checksum(&envelope.bank)?==envelope.sha256,"default fastlock checksum mismatch");
+        envelope.bank.validate()?;
+        Ok(Some(envelope.bank))
+    }
+
+    pub(super) fn save(&self, bank: BankFile) -> Result<BankFile> {
+        self.check_storage()?;
+        bank.validate()?;
+        let envelope = Envelope { sha256: checksum(&bank)?, bank };
+        let parent = self.path.parent().context("fastlock bank parent")?;
+        fs::create_dir_all(parent)?;
+        let scratch = parent.join(format!(".fastlock-{}-{}.tmp",std::process::id(),super::clock_ns()));
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&scratch)?;
+        let result = (|| -> Result<()> {
+            file.write_all(&serde_json::to_vec(&envelope)?)?;
+            file.sync_all()?;
+            fs::rename(&scratch,&self.path)?;
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() { let _ = fs::remove_file(&scratch); }
+        result?;
+        Ok(envelope.bank)
+    }
+}

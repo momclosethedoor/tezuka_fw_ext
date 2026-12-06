@@ -1,6 +1,7 @@
 //! Interactive owner for the row99 guarded RAM runtime.
 #![allow(missing_docs)]
 mod calibration;
+mod fastlock_defaults;
 mod field;
 mod resident_field;
 mod generated;
@@ -56,6 +57,8 @@ struct Config {
     #[serde(default)]
     setup: PathBuf,
     output: PathBuf,
+    #[serde(default)]
+    fastlock_defaults: Option<fastlock_defaults::Config>,
     view: SocketAddr,
     video: SocketAddr,
     #[serde(default)]
@@ -473,6 +476,10 @@ fn validate(v: &Value) -> Result<()> {
         Some("antennas") => {
             ensure!(!parse_antenna_bands(&v["antenna_bands"])?.is_empty(), "antenna table required");
         }
+        Some("calibrate_defaults") => {
+            ensure!(v.as_object().is_some_and(|o| o.keys().all(|key| matches!(key.as_str(),"op"|"id"))),
+                "calibrate_defaults takes no scan settings");
+        }
         Some("alternative") => {
             int(v, "source_generation", 1, u64::MAX)?;
             int(v, "source_position", 0, 65534)?;
@@ -743,6 +750,10 @@ async fn submit(
             StatusCode::CONFLICT,
             Json(json!({"error":"another hardware command is pending"})),
         );
+    }
+    if cmd["op"]=="calibrate_defaults" && (q.capabilities["default_fastlock"]!=true
+        || q.actual["running"]==true || q.actual["tx"]["on"]!=false) {
+        return (StatusCode::CONFLICT, Json(json!({"error":"default calibration requires a stopped radio"})));
     }
     if let Some(reason) = tx_conflict(&cmd, &q.actual, q.capabilities["tx_on"] == true) {
         return (StatusCode::CONFLICT, Json(json!({"id":id,"error":reason})));
@@ -1901,7 +1912,7 @@ fn worker(
         pending["failed_plan"] = Value::Null;
         pending["field_watch"] = Value::Null;
         let (radio_lock, lock_error) = if manual && pending["xtg1_wait_ticks"].is_number()
-            && (matches!(op,"antennas"|"scan"|"alternative"|"cancel_alternative")
+            && (matches!(op,"antennas"|"calibrate_defaults"|"scan"|"alternative"|"cancel_alternative")
                 || op == "return" && pending["return_mode"] == "scan") {
             match carrier.radio_lock(&shared.switch) {
                 Ok(file) => (Some(file), None),
@@ -1919,20 +1930,33 @@ fn worker(
                 "close video before changing mode"
             );
             match op {
-                "antennas" => {
+                "antennas" | "calibrate_defaults" => {
                     ensure!(pending["catalog_policy"] == true, "antenna catalog disabled");
+                    let refresh = op == "calibrate_defaults";
+                    if refresh {
+                        ensure!(c.fastlock_defaults.is_some() && before["running"] != true
+                            && before["tx"]["on"] != true, "stop the radio before calibrating default profiles");
+                    }
                     if carrier.on() { pending["tx"] = carrier.off()?; }
                     pending["mode"] = json!("scan");
                     pending["scan"]["run"] = json!(false);
-                    pending["scan"]["antenna_bands"] = request["antenna_bands"].clone();
+                    let bands = if refresh {pending["catalog_antennas"].clone()} else {request["antenna_bands"].clone()};
+                    pending["scan"]["antenna_bands"] = bands.clone();
                     pending["scan"]["mixer"] = pending["catalog_mixer"].clone();
-                    pending["scan_bounds"] = json!(scan_bounds(&c,&parse_antenna_bands(&request["antenna_bands"])?)?);
-                    let (next, info) = calibration.catalog(&pending,&shared)?;
-                    let tmp = c.output.join("antennas.json.tmp");
-                    fs::write(&tmp, serde_json::to_vec(&request["antenna_bands"])?)?;
-                    fs::rename(tmp,c.output.join("antennas.json"))?;
+                    pending["scan_bounds"] = json!(scan_bounds(&c,&parse_antenna_bands(&bands)?)?);
+                    let (next, info) = calibration.catalog(&pending,&shared,c.fastlock_defaults.as_ref(),refresh)?;
+                    if !refresh {
+                        let tmp = c.output.join("antennas.json.tmp");
+                        fs::write(&tmp, serde_json::to_vec(&bands)?)?;
+                        fs::rename(tmp,c.output.join("antennas.json"))?;
+                    }
                     calibration = next;
-                    pending["catalog_antennas"] = request["antenna_bands"].clone();
+                    let default_status = info["default_fastlock"].clone();
+                    if default_status["warnings"].as_array().is_some_and(|warnings| !warnings.is_empty()) {
+                        tracing::warn!(status = %default_status, "default fastlock bank");
+                    }
+                    pending["default_fastlock"] = default_status;
+                    pending["catalog_antennas"] = bands;
                     pending["catalog"] = info;
                     pending["running"] = json!(false);
                     return Ok(None);
@@ -2902,6 +2926,10 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     ensure!(c.roi.is_none_or(|peer| peer.is_ipv4()), "ROI destination must be IPv4");
     let catalog_policy = c.scan["planner_version"] == 2 && c.scan["catalog_on_boot"] != false
         && c.external_mixer.is_none();
+    if let Some(config) = &c.fastlock_defaults {
+        ensure!(catalog_policy, "default fastlock requires the v2 antenna catalog");
+        config.validate()?;
+    }
     if let Some(preview) = &c.field_preview {
         preview.validate()?;
     }
@@ -3078,6 +3106,9 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "manual_demod_tx_available":demod_tx,
         "scan_bounds":bounds});
     initial["xtg1_wait_ticks"] = json!(xtg1);
+    if c.fastlock_defaults.is_some() {
+        initial["default_fastlock"] = json!({"state":"checking","warnings":[]});
+    }
     let grid_27 = match c.scan["sweep_geometry"].as_str() {
         Some("27/9") => true,
         Some("legacy") => false,
@@ -3123,6 +3154,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "mixer_threshold_hz":threshold,"mixer_input_multiplier":mult,"scan_rf_bounds_hz":rf_bounds,
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
     capabilities["control_tcp_port"] = json!(control_port);
+    capabilities["default_fastlock"] = json!(c.fastlock_defaults.is_some());
     let listener = tokio::net::TcpListener::bind(listen).await?;
     unsafe {
         libc::signal(

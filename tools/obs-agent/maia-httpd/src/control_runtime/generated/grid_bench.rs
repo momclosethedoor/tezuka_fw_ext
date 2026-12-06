@@ -182,13 +182,19 @@ fn covers([mut cursor, end]: [u64; 2], spans: impl IntoIterator<Item = [u64; 2]>
 
 pub(super) fn lobes(bounds: [u64;2], center: i64, offset: i64, side: i64, tone: Option<i64>)
     -> Vec<[u64;2]> {
+    lobes_in_if(bounds, center, offset, side, tone, None)
+}
+
+pub(super) fn lobes_in_if(bounds: [u64;2], center: i64, offset: i64, side: i64, tone: Option<i64>,
+                         limits: Option<[i64;2]>) -> Vec<[u64;2]> {
     let [lo,hi] = bounds.map(|f| f as i64);
     let extent = 27_000_000;
     let dc = mixer_math::DC_CLEARANCE;
     let spans = [[center-extent,center-dc],[center+dc,center+extent]];
-    let mut passbands = vec![[70_000_000,6_000_000_000]];
+    let [if_lo,if_hi] = limits.unwrap_or([70_000_000,6_000_000_000]);
+    let mut passbands = vec![[if_lo,if_hi]];
     if let Some(tx) = tone {
-        passbands = vec![[70_000_000,tx-35_520_000-1],[tx+35_520_000+1,6_000_000_000]];
+        passbands = vec![[if_lo,if_hi.min(tx-35_520_000-1)],[if_lo.max(tx+35_520_000+1),if_hi]];
     }
     let mut clean = Vec::new();
     for [a,b] in spans {

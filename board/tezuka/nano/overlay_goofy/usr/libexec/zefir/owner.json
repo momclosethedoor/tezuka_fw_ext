@@ -1,4 +1,8 @@
 {
+  "fastlock_defaults": {
+    "path": "/mnt/jffs2/zefir/fastlock-defaults.json",
+    "temperature_warning_milli_c": 10000
+  },
   "scan": {
     "op": "scan",
     "run": false,
