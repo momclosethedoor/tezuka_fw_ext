@@ -3238,6 +3238,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_calibration_is_an_explicit_command_without_scan_settings() {
+        assert!(validate(&json!({"op":"calibrate_defaults"})).is_ok());
+        assert!(validate(&json!({"op":"calibrate_defaults","gain_db":20})).is_err());
+    }
+
+    #[test]
     fn plan_reuses_one_slot_for_each_range_and_mirrors_the_if() {
         let p = ScanTxProfile {
             pll_hz: 2_250_000_000,
@@ -3251,6 +3257,7 @@ mod tests {
             boot_id: String::new(),
             setup: "setup".into(),
             output: "out".into(),
+            fastlock_defaults: None,
             view: "127.0.0.1:1".parse().unwrap(),
             video: "127.0.0.1:2".parse().unwrap(),
             route: "127.0.0.1:3".parse().unwrap(),
