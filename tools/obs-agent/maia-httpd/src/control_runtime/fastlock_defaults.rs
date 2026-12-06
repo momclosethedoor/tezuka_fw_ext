@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,10 +43,10 @@ impl Conditions {
         ensure!(!board_id.is_empty(), "missing board serial");
         let clocks = fs::read_to_string("/sys/kernel/debug/clk/clk_summary")?;
         let rate = |name| -> Result<u64> {
-            let word = clocks.lines().filter_map(|line| {
+            let word = clocks.lines().find_map(|line| {
                 let mut fields = line.split_whitespace();
                 (fields.next()? == name).then(|| fields.nth(3)).flatten()
-            }).next().context("missing synthesizer reference clock")?;
+            }).context("missing synthesizer reference clock")?;
             Ok(word.parse()?)
         };
         let refclk_hz = [rate("spi0.0-rx_refclk")?, rate("spi0.0-tx_refclk")?];
@@ -186,16 +187,74 @@ impl Config {
         let parent = self.path.parent().context("fastlock bank parent")?;
         fs::create_dir_all(parent)?;
         let scratch = parent.join(format!(".fastlock-{}-{}.tmp",std::process::id(),super::clock_ns()));
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&scratch)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&scratch)?;
         let result = (|| -> Result<()> {
             file.write_all(&serde_json::to_vec(&envelope)?)?;
             file.sync_all()?;
             fs::rename(&scratch,&self.path)?;
+            #[cfg(unix)]
             File::open(parent)?.sync_all()?;
             Ok(())
         })();
         if result.is_err() { let _ = fs::remove_file(&scratch); }
         result?;
         Ok(envelope.bank)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conditions(temp: i32) -> Conditions {
+        Conditions {
+            radio: Radio {
+                board_id: "pluto-fixture".into(), kernel: "6.12.77".into(),
+                driver: "ad9361-obs006d".into(), iio: vec!["61440000".into()],
+                refclk_hz: [80_000_000;2],
+            },
+            temperature_milli_c: Some(temp),
+        }
+    }
+
+    fn bank() -> BankFile {
+        let words = [150,0,0,0,0,65,135,7,238,85,111,221,112,252,11,160];
+        BankFile::new(conditions(20_000),Bank::from([(6_000_000_000,(6_000_000_000,words))]),
+                      Bank::new()).unwrap()
+    }
+
+    #[test]
+    fn environmental_warning_does_not_invalidate_matching_hardware() {
+        let bank = bank();
+        assert!(bank.compatible(&conditions(29_999)));
+        assert!(bank.conditions.warnings(&conditions(29_999),10_000).is_empty());
+        assert_eq!(bank.conditions.warnings(&conditions(30_000),10_000)[0]["code"],
+                   "temperature_deviation");
+        let mut changed = conditions(20_000);
+        changed.radio.refclk_hz[1] = 40_000_000;
+        assert!(!bank.compatible(&changed));
+        assert_eq!(bank.conditions.warnings(&changed,10_000)[0]["reference_clock_changed"],true);
+    }
+
+    #[test]
+    fn saved_bank_round_trip_rejects_corruption_and_preserves_last_good_bank() {
+        let directory = std::env::temp_dir().join(format!(
+            "zefir-fastlock-test-{}-{}",std::process::id(),super::super::clock_ns()));
+        let config = Config { path: directory.join("bank.json"), temperature_warning_milli_c:10_000 };
+        assert!(config.load().unwrap().is_none());
+        let good = config.save(bank()).unwrap();
+        let mut invalid = bank();
+        invalid.rx.get_mut(&6_000_000_000).unwrap().1[0] = 149;
+        assert!(config.save(invalid).is_err());
+        assert_eq!(config.load().unwrap().unwrap().rx,good.rx);
+        let text = fs::read_to_string(&config.path).unwrap();
+        fs::write(&config.path,text.replacen("pluto-fixture","pluto-altered",1)).unwrap();
+        assert!(config.load().is_err());
+        fs::remove_file(&config.path).unwrap();
+        fs::remove_dir(&directory).unwrap();
     }
 }
