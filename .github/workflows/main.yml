@@ -44,7 +44,8 @@ run-name: >-
 
 jobs:
   spur-arm:
-    if: inputs.build_spur_agent
+    needs: matrix
+    if: needs.matrix.outputs.nano == 'true' || inputs.build_spur_agent
     uses: ./.github/workflows/system-agent.yml
 
   matrix:
@@ -54,6 +55,7 @@ jobs:
       pull-requests: read
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      nano: ${{ steps.set-matrix.outputs.nano }}
       # 'true' iff exactly one board in the matrix. Used by tezuka
       # job to gate the output/<board> cache.
       single_board: ${{ steps.set-matrix.outputs.single_board }}
@@ -89,6 +91,7 @@ jobs:
           fi
           COUNT=$(jq 'length' <<<"$INCLUDE")
           echo "matrix={\"include\":${INCLUDE}}" >> "$GITHUB_OUTPUT"
+          echo "nano=$(jq -r 'any(.[]; .board == "nano")' <<<"$INCLUDE")" >> "$GITHUB_OUTPUT"
           # 'true' iff dispatched with a single board; gates the
           # per-board output/ cache (3 GB) which doesn't fit budget
           # at COUNT=14 (one row per board.json entry -- fishball_mini_7010
@@ -195,31 +198,16 @@ jobs:
             libgnutls28-dev curl kmod
 
       - uses: actions/download-artifact@v8
-        if: '!inputs.build_spur_agent'
-        with:
-          name: obs007c-main-agent
-          path: zefir-arm
-          run-id: 46776476423
-          github-token: ${{ github.token }}
-
-      - uses: actions/download-artifact@v8
-        if: inputs.build_spur_agent && matrix.board == 'nano'
+        if: matrix.board == 'nano'
         with:
           name: obs007c-main-agent
           path: zefir-arm
 
       - name: Stage ZEFIR ARM runtime
         if: matrix.board == 'nano'
-        env:
-          BUILD_SPUR_AGENT: ${{ inputs.build_spur_agent }}
         run: |
           set -euo pipefail
           (cd zefir-arm && sha256sum -c SHA256SUMS)
-          if [[ "$BUILD_SPUR_AGENT" != true ]]; then
-            (cd zefir-arm && printf '%s\n' \
-              'ed0bf590fa6ea456405fa8374f883d7861cdf77df743fa472241528a7d5e1a30  maia-httpd' \
-              '45d809ecb4d4d92f0a801ea75e632e07a933675bdeae9e8f490243958f2a0fa6  obs-ffm1-iio' | sha256sum -c -)
-          fi
           overlay=board/tezuka/nano/overlay_goofy
           install -Dm755 zefir-arm/maia-httpd "$overlay/usr/bin/maia-delivery"
           install -Dm755 zefir-arm/obs-ffm1-iio "$overlay/usr/libexec/zefir/obs-ffm1-iio"
