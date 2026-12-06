@@ -1,4 +1,4 @@
-//! Board-local default bank. Refresh only on an explicit settings command.
+//! Board-local default bank. Persist only on an explicit settings command.
 use super::{attr, calibration::Bank};
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::digest::{SHA256, digest};
@@ -22,7 +22,7 @@ pub(super) struct Config {
     temperature_warning_milli_c: u32,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Radio {
     board_id: String,
     kernel: String,
@@ -31,7 +31,7 @@ struct Radio {
     refclk_hz: [u64; 2],
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Conditions {
     radio: Radio,
     temperature_milli_c: Option<i32>,
@@ -83,7 +83,7 @@ impl Conditions {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct BankFile {
     format: u32,
     saved_unix_s: u64,
@@ -117,8 +117,9 @@ fn validate_profiles(bank: &Bank, reference: u64) -> Result<()> {
 
 impl BankFile {
     pub(super) fn new(conditions: Conditions, rx: Bank, tx: Bank) -> Result<Self> {
-        let saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        Ok(Self { format: FORMAT, saved_unix_s, conditions, rx, tx })
+        let bank = Self { format: FORMAT, saved_unix_s: 0, conditions, rx, tx };
+        bank.validate()?;
+        Ok(bank)
     }
 
     fn validate(&self) -> Result<()> {
@@ -180,9 +181,10 @@ impl Config {
         Ok(Some(envelope.bank))
     }
 
-    pub(super) fn save(&self, bank: BankFile) -> Result<BankFile> {
+    pub(super) fn save(&self, mut bank: BankFile) -> Result<BankFile> {
         self.check_storage()?;
         bank.validate()?;
+        bank.saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let envelope = Envelope { sha256: checksum(&bank)?, bank };
         let parent = self.path.parent().context("fastlock bank parent")?;
         fs::create_dir_all(parent)?;

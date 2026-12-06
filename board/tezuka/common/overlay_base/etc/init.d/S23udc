@@ -36,7 +36,8 @@ create_iiod_context_attributes() {
 			[ "$(cat "${dev}"/name)" = "ad9361-phy" ] && DEV_NAME=$(basename "${dev}")
 		done
 
-		AD936X_TYPE=$(cat /sys/bus/iio/devices/"${DEV_NAME}"/of_node/compatible | sed 's/adi,//g')
+		AD936X_TYPE=$(tr -d '\000' < /sys/bus/iio/devices/"${DEV_NAME}"/of_node/compatible | sed 's/adi,//g')
+		[ "$AD936X_TYPE" != "zefir,ad9361-obs006d" ] || AD936X_TYPE=ad9361
 		AD936X_TYPE_CAP=$(echo "$AD936X_TYPE" | tr '[:lower:]' '[:upper:]')
 		MODEL=$(echo "$model" | sed "s/AD936[34]/$AD936X_TYPE_CAP/")
 	else

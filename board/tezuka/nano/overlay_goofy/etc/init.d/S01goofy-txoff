@@ -5,6 +5,11 @@
 # Оверлей goofy nano, срез PL-4a (E:\pl\docs\FW_BUILD.md).
 case "$1" in
 start)
+	compatible=/sys/bus/spi/devices/spi0.0/of_node/compatible
+	if [ -r "$compatible" ] && [ "$(tr -d '\000' <"$compatible")" = zefir,ad9361-obs006d ]; then
+		# S60 verifies TX off after the guarded PHY's initial probe.
+		exit 0
+	fi
 	printf "goofy: TX off (boot): "
 	if /usr/sbin/goofy_tx_off boot 5; then
 		echo "OK"

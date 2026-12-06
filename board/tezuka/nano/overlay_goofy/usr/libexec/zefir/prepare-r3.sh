@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 ! pidof maia-httpd
+if [ "${1:-}" != --pl-only ]; then
 p=/sys/bus/iio/devices/iio:device0
 test "$(cat "$p/name")" = ad9361-phy
 echo 1 > "$p/out_altvoltage1_TX_LO_powerdown"
@@ -15,6 +16,7 @@ for f in in_voltage_sampling_frequency out_altvoltage0_RX_LO_frequency in_voltag
 test "$(cat "$p/in_voltage_sampling_frequency")" = 61440000
 test "$(cat "$p/out_altvoltage0_RX_LO_frequency")" = 2400000000
 test "$(cat "$p/out_altvoltage1_TX_LO_powerdown")" = 1
+fi
 # Fresh PL holds SDR reset. The sync CSR CDC cannot acknowledge in reset.
 # Read only the AXI-domain identity first, then deassert the inherited reset
 # once, with no admitted source/DMA. Never pulse/assert reset on this path.

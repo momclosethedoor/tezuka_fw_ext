@@ -251,7 +251,7 @@ jobs:
       # Iterate via: gh workflow run main.yml -f boards=fishball7020
       - name: Restore Buildroot output
         id: output-cache
-        if: needs.matrix.outputs.single_board == 'true'
+        if: matrix.board != 'nano' && needs.matrix.outputs.single_board == 'true'
         uses: actions/cache/restore@v5
         with:
           path: ${{ env.OUTPUT_DIR }}
@@ -261,11 +261,7 @@ jobs:
       # extract time; with output/ cached, extract is skipped and the
       # file goes missing. Recreate it idempotently here.
       - name: Regenerate uboot-env.config (cache workaround)
-        run: |
-          {
-            echo 'CONFIG_USE_DEFAULT_ENV_FILE=y'
-            printf 'CONFIG_DEFAULT_ENV_FILE="%s/board/tezuka/common/uboot-env.txt"\n' "$PWD"
-          } > board/tezuka/common/uboot-env.config
+        run: sh board/tezuka/common/render-uboot-env.sh "${{ matrix.board }}" --config
 
       - name: Configure ${{ matrix.board }}
         run: |
@@ -308,12 +304,17 @@ jobs:
           set -x
           make -C buildroot O="${OUTPUT_DIR}" linux V=1
 
-      - name: Verify DMA module ABI and refresh Nano PL
+      - name: Build guarded AD9361, verify modules and refresh Nano PL
         if: matrix.board == 'nano'
         run: |
           set -euo pipefail
           kernel="$OUTPUT_DIR/build/linux-custom"
+          cross="$OUTPUT_DIR/host/bin/arm-linux-"
           awk '$1 == "CONFIG_CMA_SIZE_MBYTES=64" { found=1 } END { exit !found }' "$kernel/.config"
+          grep -Fx CONFIG_XILINX_XADC=m "$kernel/.config"
+          make -C "$kernel" M="$PWD/tools/obs-guard" ARCH=arm CROSS_COMPILE="$cross" modules
+          install -m644 tools/obs-guard/obs_ad9361.ko board/tezuka/nano/overlay_goofy/usr/libexec/zefir/obs_ad9361.ko
+          modinfo -F alias tools/obs-guard/obs_ad9361.ko | grep -Fx spi:ad9361-obs006d
           for ko in board/tezuka/nano/overlay_goofy/usr/libexec/zefir/*.ko; do
             vermagic=$(modinfo -F vermagic "$ko")
             test "${vermagic% }" = '6.12.77 SMP preempt mod_unload modversions ARMv7 p2v8'

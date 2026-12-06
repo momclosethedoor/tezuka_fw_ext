@@ -1,0 +1,6 @@
+#!/bin/sh
+
+# Expose the guarded PHY before S21misc restores XO correction and S23udc starts iiod.
+if [ "${1:-}" = start ]; then
+    exec /etc/init.d/S60maia-httpd setup-radio
+fi

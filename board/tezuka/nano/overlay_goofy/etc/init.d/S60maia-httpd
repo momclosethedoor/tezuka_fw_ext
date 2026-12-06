@@ -5,20 +5,21 @@ run_dir=/run/zefir
 payload=/usr/libexec/zefir
 pidfile=$run_dir/agent.pid
 
-prepare_radio() {
+lock_radio() {
     mkdir -p "$run_dir" /run/goofy
     exec >>"$run_dir/boot.log" 2>&1
-    # Serialize reset, driver rebind and calibration with the lease worker.
+    # Serialize reset, driver setup and calibration with the lease worker.
     exec 8>/run/goofy/radio.lock
     flock -x 8
-    ready_dir=/tmp/pl-uart-obs-session
-    rm -f "$ready_dir/phase"
     cd "$payload"
+}
+
+setup_hardware() {
     test "$(uname -r)" = 6.12.77
 
     if [ ! -c /dev/obs_dma ]; then
         # The OBN5 register bank acknowledges reads only after SDR reset is released.
-        sh ./prepare-r3.sh
+        sh ./prepare-r3.sh --pl-only
         insmod ./obs_dma.ko cached=0
     fi
     test -c /dev/obs_dma
@@ -28,10 +29,22 @@ prepare_radio() {
     test "$(devmem 0x7c4601c4)" = 0x00008000
     test "$(devmem 0x7c4601c8)" = 0x00001000
 
-    if [ "$(basename "$(readlink /sys/bus/spi/devices/spi0.0/driver)")" = ad9361 ]; then
-        sh ./guard-rebind.sh
+    spi=/sys/bus/spi/devices/spi0.0
+    if [ ! -L "$spi/driver" ]; then
+        sh ./guard-rebind.sh --first-probe
     fi
-    test "$(basename "$(readlink /sys/bus/spi/devices/spi0.0/driver)")" = ad9361-obs006d
+    test "$(basename "$(readlink "$spi/driver")")" = ad9361-obs006d
+    test "$(cat /sys/bus/iio/devices/iio:device0/name)" = ad9361-phy
+    if [ ! -d /sys/module/xilinx_xadc ]; then
+        insmod ./xilinx-xadc.ko
+    fi
+}
+
+prepare_radio() {
+    lock_radio
+    ready_dir=/tmp/pl-uart-obs-session
+    rm -f "$ready_dir/phase"
+    setup_hardware
     if jq -e '.fastlock_defaults != null' "$payload/owner.json" >/dev/null; then
         echo 0 > /sys/kernel/debug/iio/iio:device0/adi,rx-fastlock-pincontrol-enable
         echo 0 > /sys/kernel/debug/iio/iio:device0/adi,tx-fastlock-pincontrol-enable
@@ -79,6 +92,12 @@ case "${1:-}" in
         ;;
     prepare)
         prepare_radio
+        ;;
+    setup-radio)
+        if ! grep -q dma_test_skip /proc/cmdline; then
+            lock_radio
+            setup_hardware
+        fi
         ;;
     stop)
         if [ -s "$pidfile" ]; then

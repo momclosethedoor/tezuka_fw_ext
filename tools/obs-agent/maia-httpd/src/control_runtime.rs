@@ -14,7 +14,7 @@ mod tx;
 mod video_egress;
 mod video_profile;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::{Json, Router, extract::{Query, State}, http::StatusCode, routing::get};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -476,9 +476,9 @@ fn validate(v: &Value) -> Result<()> {
         Some("antennas") => {
             ensure!(!parse_antenna_bands(&v["antenna_bands"])?.is_empty(), "antenna table required");
         }
-        Some("calibrate_defaults") => {
+        Some("calibrate_fastlock" | "save_fastlock_defaults" | "calibrate_defaults") => {
             ensure!(v.as_object().is_some_and(|o| o.keys().all(|key| matches!(key.as_str(),"op"|"id"))),
-                "calibrate_defaults takes no scan settings");
+                "fastlock commands take no scan settings");
         }
         Some("alternative") => {
             int(v, "source_generation", 1, u64::MAX)?;
@@ -751,9 +751,14 @@ async fn submit(
             Json(json!({"error":"another hardware command is pending"})),
         );
     }
-    if cmd["op"]=="calibrate_defaults" && (q.capabilities["default_fastlock"]!=true
-        || q.actual["running"]==true || q.actual["tx"]["on"]!=false) {
-        return (StatusCode::CONFLICT, Json(json!({"error":"default calibration requires a stopped radio"})));
+    if matches!(cmd["op"].as_str(), Some("calibrate_fastlock" | "save_fastlock_defaults" | "calibrate_defaults")) {
+        if q.capabilities["default_fastlock"]!=true || q.actual["running"]==true
+            || q.actual["tx"]["on"]!=false || q.actual["mode"]=="video" {
+            return (StatusCode::CONFLICT, Json(json!({"error":"fastlock changes require a stopped radio"})));
+        }
+        if cmd["op"]=="save_fastlock_defaults" && q.actual["fastlock_session"]["state"]!="ready" {
+            return (StatusCode::CONFLICT, Json(json!({"error":"recalibrate the working profiles first"})));
+        }
     }
     if let Some(reason) = tx_conflict(&cmd, &q.actual, q.capabilities["tx_on"] == true) {
         return (StatusCode::CONFLICT, Json(json!({"id":id,"error":reason})));
@@ -1912,7 +1917,7 @@ fn worker(
         pending["failed_plan"] = Value::Null;
         pending["field_watch"] = Value::Null;
         let (radio_lock, lock_error) = if manual && pending["xtg1_wait_ticks"].is_number()
-            && (matches!(op,"antennas"|"calibrate_defaults"|"scan"|"alternative"|"cancel_alternative")
+            && (matches!(op,"antennas"|"calibrate_fastlock"|"save_fastlock_defaults"|"calibrate_defaults"|"scan"|"alternative"|"cancel_alternative")
                 || op == "return" && pending["return_mode"] == "scan") {
             match carrier.radio_lock(&shared.switch) {
                 Ok(file) => (Some(file), None),
@@ -1930,12 +1935,22 @@ fn worker(
                 "close video before changing mode"
             );
             match op {
-                "antennas" | "calibrate_defaults" => {
+                "save_fastlock_defaults" => {
+                    let config = c.fastlock_defaults.as_ref().context("default fastlock is disabled")?;
+                    ensure!(before["running"] != true && before["tx"]["on"] == false,
+                        "stop the radio before saving default profiles");
+                    let status = calibration.save_session(config)?;
+                    pending["default_fastlock"] = status.clone();
+                    pending["catalog"]["default_fastlock"] = status;
+                    pending["fastlock_session"] = calibration.session_status();
+                    return Ok(None);
+                }
+                "antennas" | "calibrate_fastlock" | "calibrate_defaults" => {
                     ensure!(pending["catalog_policy"] == true, "antenna catalog disabled");
-                    let refresh = op == "calibrate_defaults";
+                    let refresh = op != "antennas";
                     if refresh {
                         ensure!(c.fastlock_defaults.is_some() && before["running"] != true
-                            && before["tx"]["on"] != true, "stop the radio before calibrating default profiles");
+                            && before["tx"]["on"] == false, "stop the radio before calibrating profiles");
                     }
                     if carrier.on() { pending["tx"] = carrier.off()?; }
                     pending["mode"] = json!("scan");
@@ -1944,7 +1959,12 @@ fn worker(
                     pending["scan"]["antenna_bands"] = bands.clone();
                     pending["scan"]["mixer"] = pending["catalog_mixer"].clone();
                     pending["scan_bounds"] = json!(scan_bounds(&c,&parse_antenna_bands(&bands)?)?);
-                    let (next, info) = calibration.catalog(&pending,&shared,c.fastlock_defaults.as_ref(),refresh)?;
+                    let action = match op {
+                        "calibrate_fastlock" => calibration::CatalogAction::Recalibrate,
+                        "calibrate_defaults" => calibration::CatalogAction::RecalibrateAndSave,
+                        _ => calibration::CatalogAction::Load,
+                    };
+                    let (next, info) = calibration.catalog(&pending,&shared,c.fastlock_defaults.as_ref(),action)?;
                     if !refresh {
                         let tmp = c.output.join("antennas.json.tmp");
                         fs::write(&tmp, serde_json::to_vec(&bands)?)?;
@@ -1956,6 +1976,7 @@ fn worker(
                         tracing::warn!(status = %default_status, "default fastlock bank");
                     }
                     pending["default_fastlock"] = default_status;
+                    pending["fastlock_session"] = calibration.session_status();
                     pending["catalog_antennas"] = bands;
                     pending["catalog"] = info;
                     pending["running"] = json!(false);
@@ -3108,6 +3129,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     initial["xtg1_wait_ticks"] = json!(xtg1);
     if c.fastlock_defaults.is_some() {
         initial["default_fastlock"] = json!({"state":"checking","warnings":[]});
+        initial["fastlock_session"] = calibration::Cache::default().session_status();
     }
     let grid_27 = match c.scan["sweep_geometry"].as_str() {
         Some("27/9") => true,
@@ -3155,6 +3177,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
     capabilities["control_tcp_port"] = json!(control_port);
     capabilities["default_fastlock"] = json!(c.fastlock_defaults.is_some());
+    capabilities["fastlock_session"] = json!(c.fastlock_defaults.is_some());
     let listener = tokio::net::TcpListener::bind(listen).await?;
     unsafe {
         libc::signal(
@@ -3239,8 +3262,10 @@ mod tests {
 
     #[test]
     fn default_calibration_is_an_explicit_command_without_scan_settings() {
-        assert!(validate(&json!({"op":"calibrate_defaults"})).is_ok());
-        assert!(validate(&json!({"op":"calibrate_defaults","gain_db":20})).is_err());
+        for op in ["calibrate_fastlock","save_fastlock_defaults","calibrate_defaults"] {
+            assert!(validate(&json!({"op":op})).is_ok());
+            assert!(validate(&json!({"op":op,"gain_db":20})).is_err());
+        }
     }
 
     #[test]

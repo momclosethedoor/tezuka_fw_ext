@@ -233,7 +233,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		#clock-cells = <1>;
-		compatible = "adi,ad9361";
+		compatible = "zefir,ad9361-obs006d";
 
 		/* SPI Setup */
 		reg = <0>;
@@ -305,7 +305,7 @@
 		adi,tx-rf-port-input-select-lock-enable;
 
 		//adi,update-tx-gain-in-alert-enable;
-		adi,tx-attenuation-mdB = <10000>;
+		adi,tx-attenuation-mdB = <89750>;
 		adi,tx-lo-powerdown-managed-enable;
 
 		adi,rf-rx-bandwidth-hz = <18000000>;

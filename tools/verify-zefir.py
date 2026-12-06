@@ -2,6 +2,7 @@
 """Verify the flash artifacts produced by the Nano Buildroot job."""
 
 import hashlib
+import json
 import lzma
 import struct
 import sys
@@ -62,6 +63,7 @@ def rootfs_files(raw):
         if name == 'TRAILER!!!':
             return result
         if name.startswith(('usr/libexec/zefir/', 'etc/init.d/S60')) or name in (
+            'etc/init.d/S20zefir-radio',
             'usr/bin/maia-delivery', 'usr/sbin/goofy_lease.sh', 'usr/lib/goofy/video-ready.sh', 'opt/vfat.img',
             'root/info.html', 'root/index.html', 'etc/motd.plain',
         ):
@@ -98,6 +100,9 @@ def main(images, agent):
         'd844e7963fd0cf8b7125605f72727a0e139c69a47260f81b435d826fc55e7d6c')
     dt = fdt(tree['/images/fdt@1', 'data'])
     assert dt['/memory', 'reg'] == bytes.fromhex('0000000020000000')
+    assert [value for (node, prop), value in dt.items()
+            if node.endswith('/ad9361-phy@0') and prop == 'compatible'] == [
+        b'zefir,ad9361-obs006d\0']
     partitions = {node.split('@')[-1]: struct.unpack('>II', value)
                   for (node, name), value in dt.items()
                   if '/partition@qspi-' in node and name == 'reg'}
@@ -119,12 +124,19 @@ def main(images, agent):
     for path in ('usr/sbin/goofy_lease.sh', 'usr/lib/goofy/video-ready.sh'):
         assert files[path][1] == (overlay / path).read_bytes(), path
     assert files['usr/sbin/goofy_lease.sh'][0] & 0o111
-    for path in ('obs_dma.ko', 'obs_ad9361.ko', 'obs-fl-ctl'):
+    for path in ('obs_dma.ko', 'obs_ad9361.ko', 'xilinx-xadc.ko', 'obs-fl-ctl'):
         assert files['usr/libexec/zefir/' + path][1].startswith(b'\x7fELF')
+    assert b'alias=spi:ad9361-obs006d\0' in files['usr/libexec/zefir/obs_ad9361.ko'][1]
+    owner = json.loads(files['usr/libexec/zefir/owner.json'][1])
+    assert owner['fastlock_defaults']['path'] == '/mnt/jffs2/zefir/fastlock-defaults.json'
+    assert owner['fastlock_defaults']['temperature_warning_milli_c'] == 10000
     init = files['etc/init.d/S60maia-httpd'][1]
+    early_mode, early_init = files['etc/init.d/S20zefir-radio']
+    assert early_mode & 0o111 and b'S60maia-httpd setup-radio' in early_init
     prepare = files['usr/libexec/zefir/prepare-r3.sh'][1]
     assert b'bench_split544: false' in init
-    assert init.index(b'sh ./prepare-r3.sh') < init.index(b'devmem 0x7c460050')
+    assert init.index(b'sh ./prepare-r3.sh --pl-only') < init.index(b'devmem 0x7c460050')
+    assert init.index(b'sh ./guard-rebind.sh --first-probe') < init.index(b'insmod ./xilinx-xadc.ko')
     assert prepare.index(b'devmem 0x7c460008 32 0') < prepare.index(b'devmem 0x7c460050')
     assert b'ready_dir=/tmp/pl-uart-obs-session' in init
     readiness = init.index(b'printf \'%s\\n\' OBS_READY')
@@ -140,6 +152,10 @@ def main(images, agent):
     boot = frm(images / 'boot.frm', 0x100000 + 0x20000 + 1024 + 33)
     assert len(boot[:-0x20000 - 1024]) <= 0x100000
     assert boot[:-0x20000 - 1024] == (images / 'boot.dfu').read_bytes()[:-16]
+    env = boot[-0x20000 - 1024 + 4:-1024].split(b'\0\0', 1)[0].split(b'\0')
+    for device in (b'stdin', b'stdout', b'stderr'):
+        assert [entry for entry in env if entry.startswith(device + b'=')] == [
+            device + b'=serial@e0001000']
     print('Verified Nano FIT, OBN5 r2 HSYNC, ARM runtime, ZEFIR branding and QSPI layout.')
 
 

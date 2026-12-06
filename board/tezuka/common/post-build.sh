@@ -38,6 +38,12 @@ FPGA_VERS=$(cat "${BOARD_DIR}/../${_board}/bitstream/maia-iio/bit.txt" 2>/dev/nu
 install -D -m 0644 "${BOARD_DIR}/msd/index.html" "${TARGET_DIR}/root/info.html"
 set -- "${TARGET_DIR}/root/index.html"
 if [ "${_board}" = nano ]; then
+	# Reserve iio:device0 for the guarded PHY. The service loads XADC afterwards.
+	xadc=$(find "${TARGET_DIR}/lib/modules" -type f -name xilinx-xadc.ko)
+	if [ -n "$xadc" ]; then
+		mv "$xadc" "${TARGET_DIR}/usr/libexec/zefir/xilinx-xadc.ko"
+	fi
+	test -s "${TARGET_DIR}/usr/libexec/zefir/xilinx-xadc.ko"
 	brand="${BOARD_DIR}/../nano/brand.txt"
 	python3 "${BOARD_DIR}/../nano/brand-landing.py" "$brand" \
 		"${TARGET_DIR}/root/info.html" "${TARGET_DIR}/etc/motd.plain"

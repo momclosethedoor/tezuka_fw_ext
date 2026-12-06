@@ -6,17 +6,25 @@ test "$(devmem 0x7c4601e0)" = 0x00000000
 test "$(devmem 0x7c460228)" = 0x00000000
 ! pidof obs-dma-read
 ! pidof maia-httpd
-test "$(cat /sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown)" = 1
-for en in /sys/bus/iio/devices/iio:device*/buffer/enable; do test "$(cat "$en")" = 0; done
-test "$(basename "$(readlink /sys/bus/spi/devices/spi0.0/driver)")" = ad9361
+spi=/sys/bus/spi/devices/spi0.0
+for en in /sys/bus/iio/devices/iio:device*/buffer/enable; do
+    test ! -f "$en" || test "$(cat "$en")" = 0
+done
+if [ "${1:-}" = --first-probe ]; then
+    test ! -L "$spi/driver"
+    test "$(tr -d '\000' <"$spi/of_node/compatible")" = zefir,ad9361-obs006d
+else
+    test "$(cat /sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown)" = 1
+    test "$(basename "$(readlink "$spi/driver")")" = ad9361
+    echo 79020000.cf-ad9361-lpc > /sys/bus/platform/drivers/cf_axi_adc/unbind
+    echo 79024000.cf-ad9361-dds-core-lpc > /sys/bus/platform/drivers/cf_axi_dds/unbind
+    echo spi0.0 > /sys/bus/spi/drivers/ad9361/unbind
+fi
 if test -f "$R/gpio-owner.pid"; then
  pid=$(cat "$R/gpio-owner.pid");test "$(cat /proc/$pid/comm)" = gpioset;kill -TERM "$pid";sleep 0.2
 fi
-echo 79020000.cf-ad9361-lpc > /sys/bus/platform/drivers/cf_axi_adc/unbind
-echo 79024000.cf-ad9361-dds-core-lpc > /sys/bus/platform/drivers/cf_axi_dds/unbind
-echo spi0.0 > /sys/bus/spi/drivers/ad9361/unbind
 insmod "$R/obs_ad9361.ko"
-test "$(basename "$(readlink /sys/bus/spi/devices/spi0.0/driver)")" = ad9361-obs006d
+test "$(basename "$(readlink "$spi/driver")")" = ad9361-obs006d
 # Probe after insmod may already have rebound DDS. Only an exact expected
 # driver is accepted; EBUSY is never ignored without checking the result.
 ensure_bound() {

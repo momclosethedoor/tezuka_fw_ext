@@ -3,6 +3,13 @@ use std::collections::BTreeSet;
 
 pub(super) type Bank = BTreeMap<u64, (u64, [u8; 16])>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogAction {
+    Load,
+    Recalibrate,
+    RecalibrateAndSave,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Cache {
     snapshot: Vec<String>,
@@ -17,7 +24,8 @@ pub(super) struct Cache {
     compiled: Option<CompiledPlan>,
     fixed_profiles: bool,
     default_bank: bool,
-    default_ready: bool,
+    bank_ready: bool,
+    session_bank: Option<fastlock_defaults::BankFile>,
 }
 
 #[derive(Clone)]
@@ -99,6 +107,20 @@ fn calibrate(
 }
 
 impl Cache {
+    pub fn session_status(&self) -> Value {
+        self.session_bank.as_ref().map_or_else(||json!({"state":"none"}), |bank|
+            json!({"state":"ready","rx_profiles":bank.rx.len(),"tx_profiles":bank.tx.len()}))
+    }
+
+    pub fn save_session(&mut self, config: &fastlock_defaults::Config) -> Result<Value> {
+        let bank = self.session_bank.as_ref().context("recalibrate the working profiles first")?;
+        let current = fastlock_defaults::Conditions::read(snapshot()?)?;
+        ensure!(bank.compatible(&current), "radio changed since fastlock calibration");
+        let bank = config.save(bank.clone())?;
+        self.session_bank = None;
+        Ok(bank.status(config,&current,"ready",Vec::new()))
+    }
+
     fn fixed_profiles_ready(&self) -> Result<bool> {
         Ok(self.fixed_profiles && snapshot()? == self.snapshot
             && self.keep_rx.iter().all(|key| self.rx.contains_key(key))
@@ -106,7 +128,8 @@ impl Cache {
     }
 
     pub fn catalog(&self, state: &Value, shared: &Shared,
-                   config: Option<&fastlock_defaults::Config>, refresh: bool) -> Result<(Self, Value)> {
+                   config: Option<&fastlock_defaults::Config>,
+                   action: CatalogAction) -> Result<(Self, Value)> {
         let start = Instant::now();
         let cpu_start = cpu_ns()?;
         let bands = parse_antenna_bands(&state["scan"]["antenna_bands"])?;
@@ -170,20 +193,23 @@ impl Cache {
         };
         let (preparation, default_status) = if let Some(config) = config {
             let (rx, tx) = profile_keys(tiles.iter());
-            if refresh {
+            if action != CatalogAction::Load {
                 cache.rx.clear();
                 cache.tx.clear();
                 let signature = snapshot()?;
                 let (_, desc) = cache.prepare_tiles(&full,shared,tiles,None,start,cpu_start,true)?;
                 ensure!(!shared.switch.load(Ordering::Acquire) && signature==snapshot()?,
-                    "radio changed during default fastlock calibration");
+                    "radio changed during fastlock calibration");
                 let conditions = fastlock_defaults::Conditions::read(signature)?;
                 let bank = fastlock_defaults::BankFile::new(conditions,cache.rx.clone(),cache.tx.clone())?;
-                let current = fastlock_defaults::Conditions::read(snapshot()?)?;
-                ensure!(bank.compatible(&current), "radio changed before saving default fastlock");
-                let bank = config.save(bank)?;
-                cache.default_ready = true;
-                (desc["preparation"].clone(),bank.status(config,&current,"ready",Vec::new()))
+                cache.session_bank = Some(bank);
+                cache.bank_ready = true;
+                let status = if action == CatalogAction::RecalibrateAndSave {
+                    cache.save_session(config)?
+                } else {
+                    state["default_fastlock"].clone()
+                };
+                (desc["preparation"].clone(),status)
             } else {
                 cache.rx.clear();
                 cache.tx.clear();
@@ -199,10 +225,10 @@ impl Cache {
                         if missing_rx+missing_tx>0 {
                             warnings.push(json!({"code":"profiles_missing","rx":missing_rx,"tx":missing_tx}));
                         }
-                        cache.default_ready = bank.compatible(&current) && missing_rx+missing_tx==0;
-                        let state = if cache.default_ready {"ready"} else {"incompatible"};
+                        cache.bank_ready = bank.compatible(&current) && missing_rx+missing_tx==0;
+                        let state = if cache.bank_ready {"ready"} else {"incompatible"};
                         let status = bank.status(config,&current,state,warnings);
-                        if cache.default_ready {
+                        if cache.bank_ready {
                             cache.rx = bank.rx;
                             cache.tx = bank.tx;
                         }
@@ -212,12 +238,22 @@ impl Cache {
                     Err(error) => json!({"state":"unavailable","warnings":[
                         {"code":"bank_unavailable","detail":format!("{error:#}")}]}),
                 };
+                if let Some(bank) = &self.session_bank
+                    && rx.iter().all(|key|bank.rx.contains_key(key))
+                    && tx.iter().all(|key|bank.tx.contains_key(key))
+                    && fastlock_defaults::Conditions::read(cache.snapshot.clone())
+                        .is_ok_and(|current|bank.compatible(&current)) {
+                    cache.bank_ready = true;
+                    cache.rx = bank.rx.clone();
+                    cache.tx = bank.tx.clone();
+                    cache.session_bank = Some(bank.clone());
+                }
                 let preparation = json!({"planner_version":2,"math_us":start.elapsed().as_micros() as u64,
                     "prepare_us":0,"rx_calibrated":0,"tx_calibrated":0,
                     "rx_required":rx.len(),"tx_required":tx.len(),"rx_catalog_count":cache.rx.len(),
-                    "rx_cached":if cache.default_ready {rx.len()} else {0},
-                    "tx_cached":if cache.default_ready {tx.len()} else {0},
-                    "profile_bank_reused":cache.default_ready});
+                    "rx_cached":if cache.bank_ready {rx.len()} else {0},
+                    "tx_cached":if cache.bank_ready {tx.len()} else {0},
+                    "profile_bank_reused":cache.bank_ready});
                 (preparation,status)
             }
         } else {
@@ -297,13 +333,13 @@ impl Cache {
 
     pub fn prepare(&mut self, pending: &Value, shared: &Shared) -> Result<(Vec<u8>, Value)> {
         if self.default_bank {
-            ensure!(self.default_ready && snapshot()?==self.snapshot && pending["scan"]["recalibrate"] != true,
-                "default fastlock bank requires calibration from settings");
+            ensure!(self.bank_ready && snapshot()?==self.snapshot && pending["scan"]["recalibrate"] != true,
+                "fastlock bank requires calibration from settings");
         }
         let refreshed;
         let pending = if !self.default_bank && self.fixed_profiles
             && (pending["scan"]["recalibrate"] == true || !self.fixed_profiles_ready()?) {
-            let (next, _) = Self::default().catalog(pending, shared,None,false)?;
+            let (next, _) = Self::default().catalog(pending, shared,None,CatalogAction::Load)?;
             *self = next;
             refreshed = {
                 let mut state = pending.clone();

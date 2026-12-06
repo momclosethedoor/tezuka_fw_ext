@@ -9763,6 +9763,7 @@ static int ad9361_probe(struct spi_device *spi)
 
 static const struct spi_device_id ad9361_id[] = {
 	{"ad9361", ID_AD9361}, /* 2RX2TX */
+	{"ad9361-obs006d", ID_AD9361},
 	{"ad9364", ID_AD9364}, /* 1RX1TX */
 	{"ad9361-2x", ID_AD9361_2}, /* 2 x 2RX2TX */
 	{"ad9363a", ID_AD9363A}, /* 2RX2TX */
