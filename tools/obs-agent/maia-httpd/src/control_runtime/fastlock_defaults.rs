@@ -163,7 +163,7 @@ impl Config {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(self.path.is_absolute() && self.path.file_name().is_some()
             && self.factory_seed_path.as_ref().is_none_or(|path| path.is_absolute()
-                && path != &self.path && path != &self.recovery_path())
+                && path != &self.path)
             && (1..=100_000).contains(&self.temperature_warning_milli_c), "invalid default fastlock settings");
         Ok(())
     }
@@ -179,10 +179,6 @@ impl Config {
         Ok(())
     }
 
-    fn recovery_path(&self) -> PathBuf {
-        self.path.with_extension("recovery.json")
-    }
-
     pub(super) fn load_for(&self, current: &Conditions, rx: &std::collections::BTreeSet<u64>,
                            tx: &std::collections::BTreeSet<u64>) -> Loaded {
         let score = |bank: &BankFile| (
@@ -196,23 +192,19 @@ impl Config {
         if let Err(error) = &storage {
             warnings.push(json!({"code":"bank_unavailable","source":"flash","detail":error.to_string()}));
         }
-        let recovery = self.recovery_path();
         let mut selected = None;
-        let mut primary_valid = false;
-        let mut recovery_sha = None;
         for (source,path) in [
             ("flash",storage.is_ok().then_some(self.path.as_path())),
-            ("recovery",storage.is_ok().then_some(recovery.as_path())),
             ("factory",self.factory_seed_path.as_deref()),
         ] {
             let Some(path) = path else { continue };
             match Self::read_bank(path) {
                 Ok(Some(bank)) => {
-                    if source == "flash" { primary_valid = true; }
-                    if source == "recovery" { recovery_sha = checksum(&bank).ok(); }
+                    let ready = score(&bank) == complete;
                     if selected.as_ref().is_none_or(|(_, old)| score(&bank) > score(old)) {
                         selected = Some((source,bank));
                     }
+                    if ready { break; }
                 }
                 Ok(None) => {}
                 Err(error) => warnings.push(json!({"code":"bank_unavailable","source":source,
@@ -220,18 +212,6 @@ impl Config {
             }
         }
         let (source,bank) = selected.unzip();
-        if let (Some(source),Some(bank)) = (source,&bank) && score(bank) == complete && storage.is_ok() {
-            let repair = if source != "flash" && !primary_valid {
-                self.write_default(bank)
-            } else if source == "flash" && checksum(bank).ok() != recovery_sha {
-                Self::write_validated(&recovery,bank)
-            } else {
-                Ok(())
-            };
-            if let Err(error) = repair {
-                warnings.push(json!({"code":"bank_recovery_write_failed","detail":format!("{error:#}")}));
-            }
-        }
         Loaded {bank,source,warnings}
     }
 
@@ -250,17 +230,9 @@ impl Config {
         Ok(Some(envelope.bank))
     }
 
-    pub(super) fn save(&self, mut bank: BankFile) -> Result<BankFile> {
+    pub(super) fn save(&self, bank: BankFile) -> Result<BankFile> {
         self.check_storage()?;
-        bank.saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        self.write_default(&bank)?;
-        Ok(bank)
-    }
-
-    fn write_default(&self, bank: &BankFile) -> Result<()> {
-        // Keep a recovery copy before replacing the primary file.
-        Self::write_validated(&self.recovery_path(),bank)?;
-        Self::write_validated(&self.path,bank)
+        Self::write_bank(&self.path,bank)
     }
 
     pub(super) fn collect_stale(&self) -> Result<usize> {
@@ -453,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_primary_recovers_from_flash_and_then_factory() -> Result<()> {
+    fn a_bad_user_bank_falls_back_to_factory_without_being_rewritten() -> Result<()> {
         let directory = std::env::temp_dir().join(format!(
             "zefir-fastlock-test-{}-{}",std::process::id(),super::super::clock_ns()));
         let factory = directory.join("factory.json");
@@ -464,25 +436,23 @@ mod tests {
         let current = conditions(20_000);
         assert!(config.load_for(&current,&rx,&tx).bank.is_none());
         let good = config.save(bank())?;
+        Config::write_validated(&factory,&good)?;
         let mut invalid = bank();
         invalid.rx.get_mut(&6_000_000_000).unwrap().1[0] = 149;
         assert!(config.save(invalid).is_err());
         assert_eq!(config.load_for(&current,&rx,&tx).bank.unwrap().rx,good.rx);
+        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("flash"));
         fs::write(&config.path,b"{\"bank\":\"bad\0data\"}")?;
         let recovered = config.load_for(&current,&rx,&tx);
-        assert_eq!(recovered.source,Some("recovery"));
+        assert_eq!(recovered.source,Some("factory"));
         assert_eq!(recovered.warnings[0]["source"],"flash");
-        assert_eq!(Config::read_bank(&config.path)?.unwrap().rx,good.rx);
-        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("flash"));
-        fs::write(&config.path,b"bad")?;
-        fs::write(&config.recovery_path(),b"bad")?;
-        Config::write_validated(&factory,&good)?;
+        assert_eq!(fs::read(&config.path)?,b"{\"bank\":\"bad\0data\"}");
         let mut incompatible = current.clone();
         incompatible.radio.refclk_hz[1] = 40_000_000;
         assert!(!config.load_for(&incompatible,&rx,&tx).bank.unwrap().compatible(&incompatible));
-        assert_eq!(fs::read(&config.path)?,b"bad");
+        fs::remove_file(&config.path)?;
         assert_eq!(config.load_for(&current,&rx,&tx).source,Some("factory"));
-        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("flash"));
+        assert!(!config.path.exists());
         fs::remove_dir_all(&directory)?;
         Ok(())
     }
@@ -502,7 +472,7 @@ mod tests {
         fs::write(config.lo_directory().join("9050000000-9095000000-4480000000.json"),b"saved")?;
         assert_eq!(config.collect_stale()?,3);
         assert_eq!(config.collect_stale()?,0);
-        assert!(config.recovery_path().is_file() && config.path.is_file());
+        assert!(config.path.is_file());
         assert!(directory.join(".settings-not-ours.tmp").is_file());
         assert!(config.lo_directory().join("9050000000-9095000000-4480000000.json").is_file());
         fs::remove_dir_all(&directory)?;
