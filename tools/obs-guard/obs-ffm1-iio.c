@@ -234,6 +234,7 @@ static ssize_t read_iio_block(int fd, struct iio_blocks *blocks,
 struct observation {
     uint64_t epoch;
     uint32_t version,position,outcome,started,first,end;
+    bool focus_expired;
 };
 #include "obs-fsb1-stream.h"
 
@@ -373,6 +374,46 @@ static int load_version(const char *directory,uint32_t version,struct watch_tabl
     int bad=ferror(f) || len==limit;
     if(fclose(f) || bad || watch_table_read(wat,data,len,WATCH_RESIDENT_MAX,13000000000ull)) return -1;
     return wat->version==version?0:-1;
+}
+/* The hardware deadline covers acquisition, capture and DMA. Only shorten the
+ * opening-boundary search. FSB live phases 1 and 2 have an acquired field. */
+struct focus_search {
+    uint32_t version, position, budget_ticks;
+    uint64_t generation, expired[OBS_FFM1_RECEIPTS];
+    bool configured;
+};
+static int search_window(struct focus_search *s, volatile uint32_t *reg, const char *directory,
+                         struct watch_table *wat, uint8_t *data, uint32_t hard_ticks) {
+    if (!(reg[STATUS/4]&1) || reg[FSB_LIVE/4]!=0) return 20;
+    uint32_t seq=reg[OBS_FFM1_STARTED/4], version=reg[MAP_VERSION/4], position=reg[MAP_POSITION/4];
+    if (wat->version!=version && load_version(directory,version,wat,data)) {
+        *wat=(struct watch_table){0};
+        return 20;
+    }
+    if (position>=wat->count) return 20;
+    struct watch_target t=watch_row(wat,position);
+    if (!t.enabled) return 20;
+    if (!s->configured || s->version!=version || s->position!=position || s->generation!=t.generation) {
+        char key[64];snprintf(key,sizeof key,"OBS_FOCUS_%llu",(unsigned long long)t.generation);
+        const char *value=getenv(key);
+        unsigned long ms=value?strtoul(value,NULL,10):0;
+        s->budget_ticks=ms>=1 && ms<=90 ? (uint32_t)ms*62500 : 0;
+        s->version=version;s->position=position;s->generation=t.generation;s->configured=true;
+    }
+    if (!s->budget_ticks || s->budget_ticks>=hard_ticks) return 20;
+    uint32_t left=reg[0x2b0/4];
+    if (left>hard_ticks || left<=62500) return 20;
+    uint32_t elapsed=hard_ticks-left;
+    if (elapsed<s->budget_ticks) return (int)((s->budget_ticks-elapsed+62499)/62500);
+    uint64_t epoch=((uint64_t)reg[FIELD_EPOCH_HI/4]<<32)|reg[FIELD_EPOCH_LO/4];
+    unsigned slot=(unsigned)(epoch%OBS_FFM1_RECEIPTS);
+    if (s->expired[slot]!=epoch+1 && seq==reg[OBS_FFM1_STARTED/4] &&
+        reg[MAP_VERSION/4]==version && reg[MAP_POSITION/4]==position &&
+        (reg[STATUS/4]&1) && reg[FSB_LIVE/4]==0) {
+        write_reg(reg,COMMAND,FIELD_CANCEL);
+        s->expired[slot]=epoch+1;
+    }
+    return 20;
 }
 static int report(const struct observation *o, const struct watch_table *wat,
                   enum preview_result status, size_t bytes, bool send_enabled, double receipt_time)
@@ -526,6 +567,7 @@ int main(int argc,char **argv)
     enum preview_result terminal_status=PREVIEW_READY;
     double receipt_time=0;
     int pending=0,draining=0,failed=0;
+    struct focus_search focus={0};
     rc=0;
     problem=NULL;
     for(;;) {
@@ -580,6 +622,7 @@ int main(int argc,char **argv)
         while(pending || reg[LEVEL/4]&FFM_HEAD_AVAILABLE) {
             if(!pending) {
                 obs=get_head(reg);
+                obs.focus_expired=obs.outcome==4 && focus.expired[obs.epoch%OBS_FFM1_RECEIPTS]==obs.epoch+1;
                 receipt_time=monotonic();
                 if(wat.version!=obs.version && load_version(argv[1],obs.version,&wat,watch_bytes)) {
                     wat=(struct watch_table){0};
@@ -658,6 +701,9 @@ int main(int argc,char **argv)
         }
         if(expired || (draining && !pending && !egress.count && !(reg[STATUS/4]&FIELD_ACTIVE) &&
            !(reg[LEVEL/4]&FFM_LEVEL_COUNT))) break;
+        int search_ms=20;
+        if(!draining && !source_failure && !pending)
+            search_ms=search_window(&focus,reg,argv[1],&wat,watch_bytes,(uint32_t)ms*62500);
         if(got>0) continue;
         int wake_fd=pollfd;
 #ifdef OBS_SCAN_STREAM_BENCH
@@ -670,6 +716,7 @@ int main(int argc,char **argv)
         int wait_ms=draining?(int)((deadline-monotonic())*1000)+1:(int)ms;
         if(wait_ms<0) wait_ms=0;
         if(wait_ms>20) wait_ms=20;
+        if(search_ms<wait_ms)wait_ms=search_ms;
         if(poll(p,2,wait_ms)<0 && errno!=EINTR) {
             if(source_failure) break;
             source_failure="IIO poll failed";

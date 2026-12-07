@@ -2619,7 +2619,7 @@ fn worker(
             if let Some(directory)=field_directory.as_ref() {
                 let mut renewed=Instant::now();
                 let session=resident_field::Session::start(c.resident_field.as_ref().unwrap(),
-                    directory,c.field_video.unwrap_or(c.video),&regs,||{
+                    directory,c.field_video.unwrap_or(c.video),&regs,&targets,||{
                         ensure!(!shared.switch.load(Ordering::Acquire),"FFM1 startup cancelled");
                         if guard_rf && renewed.elapsed()>=Duration::from_millis(80) {
                             guard_cmd(&guard_fd,0x4606)?;
@@ -3407,7 +3407,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
         "roi":c.roi.is_some(),"roi_exact_bins":c.roi.is_some(),"scan_roi_only":c.roi.is_some(),
         "loop_grid_config":obn5&&c.roi.is_some(),
-        "resident_field":c.resident_field.is_some(),"video_profiles":obn5,
+        "resident_field":c.resident_field.is_some(),"field_point_focus":c.resident_field.is_some(),"video_profiles":obn5,
         "video_spectrum":obn5 && regs.read(0xe4)==2,
         "video_manual_tx":demod_tx,
         "view_power_revision":if obn5 {regs.read(0xe4)} else {1},

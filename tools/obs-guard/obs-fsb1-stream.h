@@ -115,11 +115,11 @@ static int stream_end(struct field_wire *w, const struct observation *o, const s
         "{\"kind\":\"end\",\"stream_tag\":%llu,\"epoch\":%llu,\"map_version\":%u,"
         "\"target_position\":%u,\"target_hz\":%llu,\"watch_revision\":%llu,\"watch_generation\":%llu,"
         "\"source_first\":%u,\"source_end\":%u,\"started\":%u,\"pl_outcome\":%u,"
-        "\"first\":0,\"end\":%u,\"generation_bytes\":%llu,\"error\":%u,\"qualified_field\":%s}",
+        "\"first\":0,\"end\":%u,\"generation_bytes\":%llu,\"error\":%u,\"focus_expired\":%s,\"qualified_field\":%s}",
         (unsigned long long)w->tag,(unsigned long long)o->epoch,o->version,o->position,
         (unsigned long long)t.hz,(unsigned long long)wat->revision,(unsigned long long)t.generation,
         o->first,o->end,o->started,o->outcome,success?o->end-o->first:0,
-        (unsigned long long)bytes,(unsigned)payload_status,success?"true":"false");
+        (unsigned long long)bytes,(unsigned)payload_status,o->focus_expired?"true":"false",success?"true":"false");
     if(n<0 || (size_t)n>=sizeof meta ||
        field_queue(q,FIELD_END,w->tag,meta,NULL,0,monotonic())) return -1;
     w->active=false;

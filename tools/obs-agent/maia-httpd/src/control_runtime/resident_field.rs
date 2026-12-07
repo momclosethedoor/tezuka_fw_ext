@@ -34,6 +34,8 @@ pub(super) struct Target {
     lo_hz: u64,
     hi_hz: u64,
     generation: u64,
+    #[serde(default)]
+    focus_ms: Option<u32>,
 }
 
 pub(super) fn targets(value: &Value) -> Result<Vec<Target>> {
@@ -41,7 +43,8 @@ pub(super) fn targets(value: &Value) -> Result<Vec<Target>> {
     let targets: Vec<Target> = serde_json::from_value(value.clone()).context("field_targets")?;
     let mut ids = BTreeSet::new();
     ensure!(targets.len() <= 10 && targets.iter().all(|t| t.target_id > 0 && ids.insert(t.target_id)
-        && t.generation > 0 && (70_000_000..t.hi_hz).contains(&t.lo_hz)
+        && t.generation > 0 && (70_000_000..=t.hi_hz).contains(&t.lo_hz)
+        && t.focus_ms.is_none_or(|ms| (1..=90).contains(&ms))
         && t.hi_hz <= super::plan_math::MAX_RF), "resident FIELD targets, unique IDs and RF bounds");
     Ok(targets)
 }
@@ -70,15 +73,15 @@ impl Plan {
         for target in targets {
             let hz = target.lo_hz + (target.hi_hz - target.lo_hz)/2;
             for phase in ["A", "B"] {
-                let (_, index, offset) = positions.iter().enumerate().filter_map(|(index, row)| {
+                let Some((_, index, offset)) = positions.iter().enumerate().filter_map(|(index, row)| {
                     if row["rx_available"]!=true || row["transition_only"]==true || row["sweep_phase"]!=phase
                         || occupied.contains(&index) { return None; }
                     let covers = row["rf_ranges"].as_array()?.iter().any(|bounds|
-                        bounds[0].as_u64().is_some_and(|lo| lo <= target.lo_hz)
-                         && bounds[1].as_u64().is_some_and(|hi| hi >= target.hi_hz));
+                        bounds[0].as_u64().is_some_and(|lo| lo <= hz)
+                         && bounds[1].as_u64().is_some_and(|hi| hi >= hz));
                     let offset = row["side_sign"].as_i64()? * (hz as i64-row["rf_center_hz"].as_i64()?);
                     covers.then_some((offset.unsigned_abs(),index,offset))
-                }).min().ok_or_else(|| anyhow!("target {} has no free usable {phase} visit",target.target_id))?;
+                }).min() else { continue; };
                 occupied.insert(index);
                 let nco = (offset * (1 << 28) / FS as i64) as u32 & 0x0fff_ffff;
                 let at=32+index*32;
@@ -101,9 +104,10 @@ impl Plan {
                 }
                 assignments.push(json!({"target_id":target.target_id,"lo_hz":target.lo_hz,
                     "hi_hz":target.hi_hz,"target_hz":hz,"position":index,"phase":phase,
-                    "nco":nco,"generation":target.generation}));
+                    "nco":nco,"generation":target.generation,"focus_ms":target.focus_ms}));
             }
         }
+        put(&mut table,24,assignments.len() as u32);
         Ok(Self{bytes:table,summary:json!({"version":version,"revision":revision,
             "positions":positions.len(),"assignments":assignments})})
     }
@@ -126,11 +130,16 @@ const FFM1_SESSION: usize = 0x354;
 
 impl Session {
     pub(super) fn start(config: &Config, directory: &Path, peer: SocketAddr, regs: &Registers,
-        mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
+        targets: &[Target], mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
         let log=directory.join("collector.log");
         let mut command=Command::new(&config.collector);
         command.arg(directory).arg(config.timeout_ms.to_string())
             .env("OBS_FFM1_HOST",peer.ip().to_string()).env("OBS_FFM1_PORT",peer.port().to_string());
+        for target in targets {
+            if let Some(ms)=target.focus_ms {
+                command.env(format!("OBS_FOCUS_{}",target.generation),ms.to_string());
+            }
+        }
         #[cfg(feature="scan-stream-bench")]
         if std::env::var_os("OBS_FFM1_TRACE").is_some() { command.env("OBS_FFM1_TRACE","1"); }
         let mut child=command
