@@ -3410,7 +3410,6 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "resident_field":c.resident_field.is_some(),"video_profiles":obn5,
         "video_spectrum":obn5 && regs.read(0xe4)==2,
         "video_manual_tx":demod_tx,
-        "video_rx_gain":true,
         "view_power_revision":if obn5 {regs.read(0xe4)} else {1},
         "spectrum_abi":if obn5 {"OBN5"} else if obn3 {"OBN3"} else {"OBN2"},
         "ring_layout":if c.bench_obn3_layout{"obn3-ram-displaced"}else if c.bench_split544{"split544"}else{"native"},"ps_tx_process_owner":guard_info[126]==1,"mixer":c.external_mixer.is_none(),"finite_field":c.field_preview.is_some()||c.resident_field.is_some(),"bench_roi":c.bench_roi.is_some(),
@@ -3420,6 +3419,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "xtg1":guard_info[117]==XTG1,"xtg1_opt_in":xtg1.is_some(),"visit_ack_version":4,
         "mixer_threshold_hz":threshold,"mixer_input_multiplier":mult,"scan_rf_bounds_hz":rf_bounds,
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
+    capabilities["video_rx_gain"] = json!(true);
     capabilities["control_tcp_port"] = json!(control_port);
     capabilities["default_fastlock"] = json!(c.fastlock_defaults.is_some());
     capabilities["fastlock_session"] = json!(c.fastlock_defaults.is_some());
