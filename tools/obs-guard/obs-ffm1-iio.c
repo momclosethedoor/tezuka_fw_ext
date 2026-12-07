@@ -360,7 +360,7 @@ static struct observation get_head(volatile uint32_t *reg)
     for(unsigned i=0;i<6;++i) words[i]=reg[HEAD/4+i];
     __sync_synchronize();
     return (struct observation){words[0]|((uint64_t)words[1]<<32),words[2],
-        words[3]&65535,(words[3]>>16)&15,(words[3]>>20)&1,words[4],words[5]};
+        words[3]&65535,(words[3]>>16)&15,(words[3]>>20)&1,words[4],words[5],false};
 }
 static int load_version(const char *directory,uint32_t version,struct watch_table *wat,uint8_t *data)
 {
