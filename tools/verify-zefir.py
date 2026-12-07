@@ -100,9 +100,14 @@ def main(images, agent):
         'd844e7963fd0cf8b7125605f72727a0e139c69a47260f81b435d826fc55e7d6c')
     dt = fdt(tree['/images/fdt@1', 'data'])
     assert dt['/memory', 'reg'] == bytes.fromhex('0000000020000000')
-    assert [value for (node, prop), value in dt.items()
-            if node.endswith('/ad9361-phy@0') and prop == 'compatible'] == [
-        b'zefir,ad9361-obs006d\0']
+    phy, = [node for node, prop in dt
+            if node.endswith('/ad9361-phy@0') and prop == 'compatible']
+    assert dt[phy, 'compatible'] == b'zefir,ad9361-obs006d\0'
+    assert struct.unpack('>6I', dt[phy, 'adi,rx-path-clock-frequencies']) == (
+        983040000, 491520000, 245760000, 122880000, 61440000, 61440000)
+    assert struct.unpack('>6I', dt[phy, 'adi,tx-path-clock-frequencies']) == (
+        983040000, 245760000, 122880000, 61440000, 61440000, 61440000)
+    assert dt[phy, 'adi,rf-rx-bandwidth-hz'] == struct.pack('>I', 56000000)
     partitions = {node.split('@')[-1]: struct.unpack('>II', value)
                   for (node, name), value in dt.items()
                   if '/partition@qspi-' in node and name == 'reg'}
@@ -137,6 +142,8 @@ def main(images, agent):
     assert b'bench_split544: false' in init
     assert init.index(b'sh ./prepare-r3.sh --pl-only') < init.index(b'devmem 0x7c460050')
     assert init.index(b'sh ./guard-rebind.sh --first-probe') < init.index(b'insmod ./xilinx-xadc.ko')
+    assert init.index(b'require_radio_attr in_voltage_sampling_frequency 61440000') < init.index(
+        b'printf \'%s\\n\' OBS_READY')
     assert prepare.index(b'devmem 0x7c460008 32 0') < prepare.index(b'devmem 0x7c460050')
     assert b'ready_dir=/tmp/pl-uart-obs-session' in init
     readiness = init.index(b'printf \'%s\\n\' OBS_READY')

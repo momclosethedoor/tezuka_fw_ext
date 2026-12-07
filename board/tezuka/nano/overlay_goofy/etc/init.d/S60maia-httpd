@@ -14,6 +14,14 @@ lock_radio() {
     cd "$payload"
 }
 
+require_radio_attr() {
+    actual=$(cat "/sys/bus/iio/devices/iio:device0/$1")
+    if [ "$actual" != "$2" ]; then
+        printf 'ZEFIR radio %s: expected %s, read %s\n' "$1" "$2" "$actual" >&2
+        return 1
+    fi
+}
+
 setup_hardware() {
     test "$(uname -r)" = 6.12.77
 
@@ -30,14 +38,25 @@ setup_hardware() {
     test "$(devmem 0x7c4601c8)" = 0x00001000
 
     spi=/sys/bus/spi/devices/spi0.0
-    if [ ! -L "$spi/driver" ]; then
-        sh ./guard-rebind.sh --first-probe
+    if [ ! -f "$run_dir/radio-ready" ]; then
+        if [ -L "$spi/driver" ]; then
+            sh ./guard-rebind.sh --complete-probe
+        else
+            sh ./guard-rebind.sh --first-probe
+        fi
     fi
     test "$(basename "$(readlink "$spi/driver")")" = ad9361-obs006d
-    test "$(cat /sys/bus/iio/devices/iio:device0/name)" = ad9361-phy
+    # The PHY probe sets the clocks and analog bandwidth before powering down
+    # TX. Rewriting them here would request TX quadrature calibration with LO off.
+    require_radio_attr name ad9361-phy
+    require_radio_attr in_voltage_sampling_frequency 61440000
+    require_radio_attr out_voltage_sampling_frequency 61440000
+    require_radio_attr in_voltage_rf_bandwidth 56000000
+    require_radio_attr out_altvoltage1_TX_LO_powerdown 1
     if [ ! -d /sys/module/xilinx_xadc ]; then
         insmod ./xilinx-xadc.ko
     fi
+    : >"$run_dir/radio-ready"
 }
 
 prepare_radio() {
