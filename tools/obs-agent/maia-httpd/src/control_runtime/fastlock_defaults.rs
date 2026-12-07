@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FORMAT: u32 = 1;
@@ -39,8 +39,7 @@ pub(super) struct Conditions {
 
 impl Conditions {
     pub(super) fn read(iio: Vec<String>) -> Result<Self> {
-        let board_id = fs::read_to_string("/mnt/jffs2/serial.txt")?.trim().to_owned();
-        ensure!(!board_id.is_empty(), "missing board serial");
+        let board_id = fs::read_to_string("/mnt/jffs2/serial.txt").unwrap_or_default().trim().to_owned();
         let clocks = fs::read_to_string("/sys/kernel/debug/clk/clk_summary")?;
         let rate = |name| -> Result<u64> {
             let word = clocks.lines().find_map(|line| {
@@ -65,9 +64,8 @@ impl Conditions {
 
     fn warnings(&self, current: &Self, threshold: u32) -> Vec<Value> {
         let mut warnings = Vec::new();
-        if self.radio != current.radio {
+        if !self.matches_radio(current) {
             warnings.push(json!({"code":"radio_configuration_changed",
-                "board_changed":self.radio.board_id!=current.radio.board_id,
                 "driver_changed":self.radio.driver!=current.radio.driver || self.radio.kernel!=current.radio.kernel,
                 "iio_changed":self.radio.iio!=current.radio.iio,
                 "reference_clock_changed":self.radio.refclk_hz!=current.radio.refclk_hz}));
@@ -80,6 +78,12 @@ impl Conditions {
             _ => {}
         }
         warnings
+    }
+
+    fn matches_radio(&self, current: &Self) -> bool {
+        let a = &self.radio;
+        let b = &current.radio;
+        a.kernel == b.kernel && a.driver == b.driver && a.iio == b.iio && a.refclk_hz == b.refclk_hz
     }
 }
 
@@ -133,7 +137,7 @@ impl BankFile {
     }
 
     pub(super) fn compatible(&self, current: &Conditions) -> bool {
-        self.conditions.radio == current.radio
+        self.conditions.matches_radio(current)
     }
 
     pub(super) fn status(&self, config: &Config, current: &Conditions, status: &str,
@@ -154,7 +158,7 @@ impl Config {
         Ok(())
     }
 
-    fn check_storage(&self) -> Result<()> {
+    pub(super) fn check_storage(&self) -> Result<()> {
         if self.path.starts_with("/mnt/jffs2") {
             let mounts = fs::read_to_string("/proc/mounts")?;
             ensure!(mounts.lines().any(|line| {
@@ -167,7 +171,11 @@ impl Config {
 
     pub(super) fn load(&self) -> Result<Option<BankFile>> {
         self.check_storage()?;
-        let file = match File::open(&self.path) {
+        Self::read_bank(&self.path)
+    }
+
+    fn read_bank(path: &Path) -> Result<Option<BankFile>> {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind()==ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -181,31 +189,97 @@ impl Config {
         Ok(Some(envelope.bank))
     }
 
-    pub(super) fn save(&self, mut bank: BankFile) -> Result<BankFile> {
+    pub(super) fn save(&self, bank: BankFile) -> Result<BankFile> {
         self.check_storage()?;
+        Self::write_bank(&self.path, bank)
+    }
+
+    fn lo_directory(&self) -> PathBuf {
+        self.path.with_file_name("fastlock-banks")
+    }
+
+    pub(super) fn hardware_profile_path(&self) -> PathBuf {
+        self.path.with_file_name("hardware-profile.json")
+    }
+
+    fn lo_path(&self, key: super::generated::LoBank) -> PathBuf {
+        self.lo_directory().join(format!("{}-{}-{}.json",key.lo_hz,key.hi_hz,key.pll_hz))
+    }
+
+    pub(super) fn save_lo(&self, key: super::generated::LoBank, bank: BankFile) -> Result<BankFile> {
+        self.check_storage()?;
+        key.validate()?;
+        ensure!(bank.tx.contains_key(&key.pll_hz), "missing mixer bank PLL profile");
+        Self::write_bank(&self.lo_path(key), bank)
+    }
+
+    pub(super) fn delete_lo(&self, key: super::generated::LoBank) -> Result<()> {
+        self.check_storage()?;
+        key.validate()?;
+        let path = self.lo_path(key);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                File::open(self.lo_directory())?.sync_all()?;
+                Ok(())
+            }
+            Err(error) if error.kind()==ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn lo_banks(&self, current: &Conditions)
+        -> std::collections::BTreeMap<super::generated::LoBank, BankFile>
+    {
+        let mut banks = std::collections::BTreeMap::new();
+        if self.check_storage().is_err() { return banks; }
+        let Ok(entries) = fs::read_dir(self.lo_directory()) else { return banks };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name|name.to_str())
+                .and_then(|name|name.strip_suffix(".json")) else { continue };
+            let mut fields = name.split('-').map(str::parse::<u64>);
+            let (Some(Ok(lo_hz)),Some(Ok(hi_hz)),Some(Ok(pll_hz)),None) =
+                (fields.next(),fields.next(),fields.next(),fields.next()) else { continue };
+            let key = super::generated::LoBank {lo_hz,hi_hz,pll_hz};
+            if key.validate().is_ok() && let Ok(Some(bank)) = Self::read_bank(&path)
+                && bank.compatible(current) && bank.tx.contains_key(&key.pll_hz)
+            {
+                banks.insert(key,bank);
+            }
+        }
+        banks
+    }
+
+    fn write_bank(path: &Path, mut bank: BankFile) -> Result<BankFile> {
         bank.validate()?;
         bank.saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let envelope = Envelope { sha256: checksum(&bank)?, bank };
-        let parent = self.path.parent().context("fastlock bank parent")?;
-        fs::create_dir_all(parent)?;
-        let scratch = parent.join(format!(".fastlock-{}-{}.tmp",std::process::id(),super::clock_ns()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&scratch)?;
-        let result = (|| -> Result<()> {
-            file.write_all(&serde_json::to_vec(&envelope)?)?;
-            file.sync_all()?;
-            fs::rename(&scratch,&self.path)?;
-            #[cfg(unix)]
-            File::open(parent)?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() { let _ = fs::remove_file(&scratch); }
-        result?;
+        write_atomic(path,&serde_json::to_vec(&envelope)?)?;
         Ok(envelope.bank)
     }
+}
+
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("settings directory")?;
+    fs::create_dir_all(parent)?;
+    let scratch = parent.join(format!(".settings-{}-{}.tmp",std::process::id(),super::clock_ns()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&scratch)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&scratch,path)?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&scratch); }
+    result
 }
 
 #[cfg(test)]
@@ -240,6 +314,31 @@ mod tests {
         changed.radio.refclk_hz[1] = 40_000_000;
         assert!(!bank.compatible(&changed));
         assert_eq!(bank.conditions.warnings(&changed,10_000)[0]["reference_clock_changed"],true);
+    }
+
+    #[test]
+    fn mixer_banks_round_trip_separately_and_require_the_same_radio() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "zefir-lo-test-{}-{}",std::process::id(),super::super::clock_ns()));
+        let config = Config { path:directory.join("defaults.json"),temperature_warning_milli_c:10_000 };
+        let key = super::super::generated::LoBank {lo_hz:9_050_000_000,hi_hz:9_095_000_000,
+            pll_hz:4_480_000_000};
+        let mut prepared = bank();
+        let mut words = prepared.rx[&6_000_000_000].1;
+        words[0]=112;
+        prepared.tx.insert(key.pll_hz,(key.pll_hz,words));
+        let stored=config.save_lo(key,prepared)?;
+        assert!(config.load()?.is_none());
+        assert_eq!(config.lo_banks(&conditions(30_000))[&key].tx,stored.tx);
+        let mut other=conditions(20_000);
+        other.radio.board_id="another-board".into();
+        assert_eq!(config.lo_banks(&other)[&key].tx,stored.tx);
+        assert!(stored.conditions.warnings(&other,10_000).is_empty());
+        config.delete_lo(key)?;
+        config.delete_lo(key)?;
+        assert!(config.lo_banks(&other).is_empty());
+        fs::remove_dir_all(directory)?;
+        Ok(())
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod field;
 mod resident_field;
 mod generated;
 mod guard_take;
+mod hardware_profile;
 mod loop_grid;
 mod mixer_math;
 mod plan_math;
@@ -480,6 +481,24 @@ fn validate(v: &Value) -> Result<()> {
             ensure!(v.as_object().is_some_and(|o| o.keys().all(|key| matches!(key.as_str(),"op"|"id"))),
                 "fastlock commands take no scan settings");
         }
+        Some("suggest_lo_banks") => {
+            let (threshold, _) = generated::environment()?;
+            let [_,max] = generated::scan_rf_bounds()?;
+            let lo = int(v, "lo_hz", threshold, max-1)?;
+            int(v, "hi_hz", lo+1, max)?;
+        }
+        Some("calibrate_lo_bank" | "save_lo_bank" | "select_lo_bank" | "delete_lo_bank") => {
+            if v["op"] != "select_lo_bank" || !v["bank"].is_null() {
+                serde_json::from_value::<generated::LoBank>(v["bank"].clone())?.validate()?;
+            }
+        }
+        Some("set_mixer_if") => {
+            generated::validate_mixer_if(serde_json::from_value(v["mixer_if_range_hz"].clone())?)?;
+        }
+        Some("restore_hardware_profile") => {
+            ensure!(v.as_object().is_some_and(|o| o.keys().all(|key| matches!(key.as_str(),"op"|"id"))),
+                "factory restore takes no settings");
+        }
         Some("alternative") => {
             int(v, "source_generation", 1, u64::MAX)?;
             int(v, "source_position", 0, 65534)?;
@@ -759,6 +778,13 @@ async fn submit(
         if cmd["op"]=="save_fastlock_defaults" && q.actual["fastlock_session"]["state"]!="ready" {
             return (StatusCode::CONFLICT, Json(json!({"error":"recalibrate the working profiles first"})));
         }
+    }
+    if matches!(cmd["op"].as_str(),Some("suggest_lo_banks" | "calibrate_lo_bank" | "save_lo_bank"
+        | "select_lo_bank" | "delete_lo_bank" | "set_mixer_if" | "restore_hardware_profile"))
+        && (q.capabilities["lo_banks"] != true || q.actual["running"] == true
+            || q.actual["tx"]["on"] != false || q.actual["mode"] == "video")
+    {
+        return (StatusCode::CONFLICT,Json(json!({"error":"hardware settings require a stopped radio"})));
     }
     if let Some(reason) = tx_conflict(&cmd, &q.actual, q.capabilities["tx_on"] == true) {
         return (StatusCode::CONFLICT, Json(json!({"id":id,"error":reason})));
@@ -1917,7 +1943,8 @@ fn worker(
         pending["failed_plan"] = Value::Null;
         pending["field_watch"] = Value::Null;
         let (radio_lock, lock_error) = if manual && pending["xtg1_wait_ticks"].is_number()
-            && (matches!(op,"antennas"|"calibrate_fastlock"|"save_fastlock_defaults"|"calibrate_defaults"|"scan"|"alternative"|"cancel_alternative")
+            && (matches!(op,"antennas"|"catalog_boot"|"restore_hardware_profile"|"calibrate_fastlock"|"save_fastlock_defaults"|"calibrate_defaults"
+                |"calibrate_lo_bank"|"scan"|"alternative"|"cancel_alternative")
                 || op == "return" && pending["return_mode"] == "scan") {
             match carrier.radio_lock(&shared.switch) {
                 Ok(file) => (Some(file), None),
@@ -1927,7 +1954,7 @@ fn worker(
         let config_result = (|| {
             if let Some(error) = lock_error {return Err(error);}
             if pending["pl_timing_only"] == true {
-                ensure!(op == "antennas" || op == "scan" && cmd["planner_version"] == 2,
+                ensure!(matches!(op,"antennas"|"catalog_boot") || op == "scan" && cmd["planner_version"] == 2,
                         "PL timing fixture accepts v2 scan commands only");
             }
             ensure!(
@@ -1935,6 +1962,52 @@ fn worker(
                 "close video before changing mode"
             );
             match op {
+                "suggest_lo_banks" | "calibrate_lo_bank" | "save_lo_bank" | "select_lo_bank" | "delete_lo_bank" => {
+                    let config = c.fastlock_defaults.as_ref().context("mixer banks are disabled")?;
+                    ensure!(before["running"] != true && before["tx"]["on"] == false,
+                        "stop the radio before configuring mixer banks");
+                    let mut state = pending.clone();
+                    state["scan"]["antenna_bands"] = pending["catalog_antennas"].clone();
+                    match op {
+                        "suggest_lo_banks" => {
+                            let range = [cmd["lo_hz"].as_u64().unwrap(),cmd["hi_hz"].as_u64().unwrap()];
+                            pending["lo_candidates"] = calibration.lo_candidates(&state,range)?;
+                        }
+                        "select_lo_bank" => {
+                            let key: Option<generated::LoBank> = serde_json::from_value(cmd["bank"].clone())?;
+                            if let Some(key) = key {
+                                ensure!(key.fits(generated::mixer_if(&state)?)?,
+                                    "mixer bank falls outside the useful IF range");
+                            }
+                            calibration.select_lo(key)?;
+                        }
+                        "calibrate_lo_bank" => calibration.calibrate_lo(&state,&shared,
+                            serde_json::from_value(cmd["bank"].clone())?)?,
+                        "save_lo_bank" => calibration.save_lo(config,serde_json::from_value(cmd["bank"].clone())?)?,
+                        "delete_lo_bank" => calibration.delete_lo(config,serde_json::from_value(cmd["bank"].clone())?)?,
+                        _ => unreachable!(),
+                    }
+                    pending["lo_banks"] = calibration.lo_status();
+                    return Ok(None);
+                }
+                "set_mixer_if" => {
+                    let config = c.fastlock_defaults.as_ref().context("hardware profile unavailable")?;
+                    ensure!(before["running"] != true && before["tx"]["on"] == false,
+                        "stop the radio before configuring mixer IF");
+                    let mut profile: hardware_profile::Profile =
+                        serde_json::from_value(pending["hardware_profile_overrides"].clone())?;
+                    let previous = generated::mixer_if(&pending)?;
+                    let limits = generated::validate_mixer_if(serde_json::from_value(cmd["mixer_if_range_hz"].clone())?)?;
+                    profile.mixer_if_range_hz = Some(limits);
+                    profile.save(config)?;
+                    profile.apply(&mut pending);
+                    if previous != limits {
+                        calibration.select_lo(None)?;
+                        pending["lo_banks"] = calibration.lo_status();
+                        pending["lo_candidates"] = Value::Null;
+                    }
+                    return Ok(None);
+                }
                 "save_fastlock_defaults" => {
                     let config = c.fastlock_defaults.as_ref().context("default fastlock is disabled")?;
                     ensure!(before["running"] != true && before["tx"]["on"] == false,
@@ -1945,17 +2018,34 @@ fn worker(
                     pending["fastlock_session"] = calibration.session_status();
                     return Ok(None);
                 }
-                "antennas" | "calibrate_fastlock" | "calibrate_defaults" => {
+                "antennas" | "catalog_boot" | "restore_hardware_profile" | "calibrate_fastlock" | "calibrate_defaults" => {
                     ensure!(pending["catalog_policy"] == true, "antenna catalog disabled");
-                    let refresh = op != "antennas";
-                    if refresh {
+                    let factory_reset = op == "restore_hardware_profile";
+                    let refresh = matches!(op,"calibrate_fastlock"|"calibrate_defaults");
+                    if refresh || factory_reset {
                         ensure!(c.fastlock_defaults.is_some() && before["running"] != true
                             && before["tx"]["on"] == false, "stop the radio before calibrating profiles");
                     }
                     if carrier.on() { pending["tx"] = carrier.off()?; }
                     pending["mode"] = json!("scan");
                     pending["scan"]["run"] = json!(false);
-                    let bands = if refresh {pending["catalog_antennas"].clone()} else {request["antenna_bands"].clone()};
+                    let mut bands = if op == "antennas" {request["antenna_bands"].clone()}
+                        else {pending["catalog_antennas"].clone()};
+                    let profile_update = if let Some(config) = &c.fastlock_defaults {
+                        let profile = if factory_reset {
+                            bands = pending["hardware_factory"]["antenna_bands"].clone();
+                            Some(hardware_profile::Profile::default())
+                        } else if op == "antennas" {
+                            let mut profile: hardware_profile::Profile =
+                                serde_json::from_value(pending["hardware_profile_overrides"].clone())?;
+                            profile.antenna_bands = Some(parse_antenna_bands(&bands)?);
+                            Some(profile)
+                        } else {None};
+                        if let Some(profile) = profile {
+                            profile.apply(&mut pending);
+                            Some((config,profile))
+                        } else {None}
+                    } else {None};
                     pending["scan"]["antenna_bands"] = bands.clone();
                     pending["scan"]["mixer"] = pending["catalog_mixer"].clone();
                     pending["scan_bounds"] = json!(scan_bounds(&c,&parse_antenna_bands(&bands)?)?);
@@ -1965,7 +2055,9 @@ fn worker(
                         _ => calibration::CatalogAction::Load,
                     };
                     let (next, info) = calibration.catalog(&pending,&shared,c.fastlock_defaults.as_ref(),action)?;
-                    if !refresh {
+                    if let Some((config,profile)) = profile_update {
+                        profile.save(config)?;
+                    } else if op == "antennas" {
                         let tmp = c.output.join("antennas.json.tmp");
                         fs::write(&tmp, serde_json::to_vec(&bands)?)?;
                         fs::rename(tmp,c.output.join("antennas.json"))?;
@@ -1978,6 +2070,8 @@ fn worker(
                     pending["default_fastlock"] = default_status;
                     pending["fastlock_session"] = calibration.session_status();
                     pending["catalog_antennas"] = bands;
+                    pending["lo_banks"] = calibration.lo_status();
+                    pending["lo_candidates"] = Value::Null;
                     pending["catalog"] = info;
                     pending["running"] = json!(false);
                     return Ok(None);
@@ -1995,13 +2089,11 @@ fn worker(
                         "excluded_tx_pll_hz":p["tx_pll_hz"],"excluded_rx_lo_hz":p["rx_lo_hz"]});
                     pending["scan"]["ranges"] = json!([{"lo_hz":cmd["lo_hz"],"hi_hz":cmd["hi_hz"],"enabled":true,
                         "path":if p["mixer"]==true {"mixer"}else{"direct"}}]);
-                    pending["scan"]["antenna_bands"] = json!(BTreeMap::from([(
-                        p["antenna"].as_u64().unwrap(),
-                        [[
-                            cmd["lo_hz"].as_u64().unwrap(),
-                            cmd["hi_hz"].as_u64().unwrap()
-                        ]]
-                    )]));
+                    let antenna = p["antenna"].as_u64().unwrap();
+                    let bands = parse_antenna_bands(&before["scan"]["antenna_bands"])?;
+                    let band = bands.get(&antenna).cloned().unwrap_or_else(||vec![[
+                        cmd["lo_hz"].as_u64().unwrap(),cmd["hi_hz"].as_u64().unwrap()]]);
+                    pending["scan"]["antenna_bands"] = json!(BTreeMap::from([(antenna,band)]));
                 }
                 "cancel_alternative" | "return"
                     if resume_scan.is_some() && previous_mode == "scan" =>
@@ -2959,15 +3051,34 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     if c.scan.get("antenna_bands").is_none() && !c.antenna_bands.is_empty() {
         c.scan["antenna_bands"] = json!(c.antenna_bands);
     }
+    let legacy_antennas = c.output.join("antennas.json");
+    let mut hardware_factory = Value::Null;
+    let mut hardware_user = hardware_profile::Profile::default();
     if catalog_policy {
-        let saved = c.output.join("antennas.json");
-        if saved.exists() { c.scan["antenna_bands"] = serde_json::from_slice(&fs::read(saved)?)?; }
         if c.scan["antenna_bands"].is_null() {
             c.scan["antenna_bands"] = json!({"0":[[50_000_000u64,7_000_000_000u64]],
                                              "1":[[4_000_000_000u64,13_000_000_000u64]]});
         }
         if c.scan["mixer"].is_null() {
             c.scan["mixer"] = json!({"pll_range_hz":[2_250_000_000u64,4_500_000_000u64]});
+        }
+        if let Some(config) = &c.fastlock_defaults {
+            if let Some(bands) = option_env!("GOOFY_ANTENNA_BANDS_JSON").filter(|bands| !bands.trim().is_empty()) {
+                let bands = parse_antenna_bands(&serde_json::from_str(bands)?)?;
+                ensure!(!bands.is_empty(),"factory antenna table required");
+                c.scan["antenna_bands"] = json!(bands);
+            }
+            hardware_factory = json!({"antenna_bands":c.scan["antenna_bands"],
+                "mixer_if_range_hz":generated::factory_mixer_if()?});
+            match hardware_profile::Profile::load(config,&legacy_antennas) {
+                Ok(profile) => hardware_user = profile,
+                Err(error) => tracing::warn!(%error,"using factory hardware profile"),
+            }
+            if let Some(bands) = &hardware_user.antenna_bands {
+                c.scan["antenna_bands"] = json!(bands);
+            }
+        } else if legacy_antennas.exists() {
+            c.scan["antenna_bands"] = serde_json::from_slice(&fs::read(&legacy_antennas)?)?;
         }
     }
     validate(&c.scan)?;
@@ -3128,8 +3239,11 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "scan_bounds":bounds});
     initial["xtg1_wait_ticks"] = json!(xtg1);
     if c.fastlock_defaults.is_some() {
+        initial["hardware_factory"] = hardware_factory;
+        hardware_user.apply(&mut initial);
         initial["default_fastlock"] = json!({"state":"checking","warnings":[]});
         initial["fastlock_session"] = calibration::Cache::default().session_status();
+        initial["lo_banks"] = calibration::Cache::default().lo_status();
     }
     let grid_27 = match c.scan["sweep_geometry"].as_str() {
         Some("27/9") => true,
@@ -3178,6 +3292,9 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["control_tcp_port"] = json!(control_port);
     capabilities["default_fastlock"] = json!(c.fastlock_defaults.is_some());
     capabilities["fastlock_session"] = json!(c.fastlock_defaults.is_some());
+    capabilities["lo_banks"] = json!(c.fastlock_defaults.is_some());
+    capabilities["lo_bank_delete"] = capabilities["lo_banks"].clone();
+    capabilities["hardware_profile"] = capabilities["lo_banks"].clone();
     let listener = tokio::net::TcpListener::bind(listen).await?;
     unsafe {
         libc::signal(
@@ -3194,8 +3311,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         loop_config: (obn5 && c.roi.is_some()).then(|| Mutex::new(loop_grid::Store::load(&c.output))),
         inbox: Mutex::new(Inbox {
             phase: if catalog_policy {"accepted"} else {"stopped"},
-            next: catalog_policy.then(||json!({"op":"antennas","id":format!("{:032x}",clock_ns()),
-                                                "antenna_bands":c.scan["antenna_bands"]})),
+            next: catalog_policy.then(||json!({"op":"catalog_boot","id":format!("{:032x}",clock_ns())})),
             actual: initial,
             capabilities,
             ..Inbox::default()

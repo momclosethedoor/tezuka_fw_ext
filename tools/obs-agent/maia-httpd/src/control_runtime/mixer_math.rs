@@ -1,8 +1,8 @@
 //! Signed Hz throughout. Frequency windows use continuous half-open edges.
 //! The IF veto encloses the measured TX-centred sweep at fixed Fs and drive.
 pub const OFFSET: i64 = 960_000;
-const IF_MIN: i64 = 70_000_000;
-const IF_MAX: i64 = 6_000_000_000;
+pub(super) const IF_MIN: i64 = 70_000_000;
+pub(super) const IF_MAX: i64 = 6_000_000_000;
 const PILOT_HALF_SPAN: i64 = 61_440_000 / 2 + 4_800_000;
 // At the tested gain the central DC feature crossed one VIEW code within
 // 10 bins on 39/40 sides. On the remaining side a broader TX-off feature
@@ -15,16 +15,18 @@ pub(super) const READBACK_MARGIN: i64 = 30;
 pub const TILE_WIDTH: i64 = HALF_PASS - DC_CLEARANCE - 2 * READBACK_MARGIN;
 
 pub fn place_rx(edges: [i64; 2], exclude: Option<i64>) -> Option<i64> {
-    let [a, b] = edges;
-    if a < IF_MIN || a >= b || b > IF_MAX || b - a > TILE_WIDTH {
-        return None;
-    }
-    let guard = DC_CLEARANCE + READBACK_MARGIN;
-    [a - guard, b + guard]
-        .into_iter()
-        .filter(|v| (IF_MIN..=IF_MAX).contains(v))
-        .filter(|v| exclude.is_none_or(|x| v.abs_diff(x) >= 15_000))
+    rx_choices(edges, [IF_MIN,IF_MAX], exclude)
         .max_by_key(|v| exclude.map_or(0, |x| v.abs_diff(x)))
+}
+
+pub(super) fn rx_choices(edges: [i64; 2], [min,max]: [i64; 2], exclude: Option<i64>) -> impl Iterator<Item=i64> {
+    let [a, b] = edges;
+    let guard = DC_CLEARANCE + READBACK_MARGIN;
+    [a.checked_sub(guard), b.checked_add(guard)]
+        .into_iter()
+        .flatten()
+        .filter(move |v| a >= min && a < b && b <= max && b-a <= TILE_WIDTH
+            && (min..=max).contains(v) && exclude.is_none_or(|x| v.abs_diff(x) >= 15_000))
 }
 
 /// Reuse exact PLL settings in the caller's priority order within each image
@@ -40,11 +42,11 @@ pub fn choose_on_antenna(
     bands: &[[u64; 2]],
 ) -> Option<Tuning> {
     let usable = |t: Tuning| place_rx(t.if_edges, exclude_rx).is_some();
-    let fallback = solve(rf, m, p, previous, exclude, usable)?;
+    let fallback = solve(rf, m, p, previous, exclude, [IF_MIN,IF_MAX], usable)?;
     let reuse = |free: &[[i64; 2]]| previous.into_iter().chain(
         selected.iter().rev().copied().filter(|pll| Some(*pll) != previous))
         .filter(|pll| free.iter().any(|[lo, hi]| (*lo..=*hi).contains(pll)))
-        .find_map(|pll| solve(rf, m, [pll; 2], Some(pll), exclude, usable));
+        .find_map(|pll| solve(rf, m, [pll; 2], Some(pll), exclude, [IF_MIN,IF_MAX], usable));
     // Try readback-safe image clearance first, followed by the nominal
     // clearance used by the descriptor. Never trade either for a saved slot.
     for margin in [READBACK_MARGIN, 0] {
@@ -53,7 +55,7 @@ pub fn choose_on_antenna(
             return Some(t);
         }
         if let Some(t) = free.into_iter()
-            .filter_map(|r| solve(rf, m, r, previous, exclude, usable))
+            .filter_map(|r| solve(rf, m, r, previous, exclude, [IF_MIN,IF_MAX], usable))
             .min_by_key(|t| t.pll.abs_diff(fallback.pll)) {
             return Some(t);
         }
@@ -106,7 +108,12 @@ pub fn choose(
     previous: Option<i64>,
     exclude: Option<i64>,
 ) -> Option<Tuning> {
-    solve(rf, mult, pll_range, previous, exclude, |_| true)
+    choose_with_if(rf, mult, pll_range, previous, exclude, [IF_MIN,IF_MAX])
+}
+
+pub(super) fn choose_with_if(rf: [i64; 2], mult: i64, pll_range: [i64; 2],
+    previous: Option<i64>, exclude: Option<i64>, limits: [i64; 2]) -> Option<Tuning> {
+    solve(rf, mult, pll_range, previous, exclude, limits, |_| true)
 }
 
 fn solve(
@@ -115,6 +122,7 @@ fn solve(
     pll_range: [i64; 2],
     previous: Option<i64>,
     exclude: Option<i64>,
+    [if_min,if_max]: [i64; 2],
     usable: impl Fn(Tuning) -> bool,
 ) -> Option<Tuning> {
     let [a, b] = rf;
@@ -146,7 +154,8 @@ fn solve(
             } else {
                 (k - 1, OFFSET + PILOT_HALF_SPAN + 1 + READBACK_MARGIN - l)
             };
-            for (coeff, value) in [(k, IF_MIN - l), (-k, h - IF_MAX), clean] {
+            let margin = if [if_min,if_max] != [IF_MIN,IF_MAX] { READBACK_MARGIN } else { 0 };
+            for (coeff, value) in [(k, if_min + margin - l), (-k, h - if_max + margin), clean] {
                 if coeff > 0 {
                     lo = lo.max(-(-value).div_euclid(coeff));
                 } else if coeff < 0 {

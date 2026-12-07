@@ -15,13 +15,7 @@ if [ "$storage" = /mnt/jffs2 ]; then
 fi
 
 (cd "$payload" && sha256sum -c fastlock-seed.sha256 >/dev/null)
-board_id=$(cat "$storage/serial.txt")
-test -n "$board_id"
-seed_board=$(jq -er '.bank | select(.format == 1) | .conditions.radio.board_id' "$seed")
-if [ "$seed_board" != "$board_id" ]; then
-    echo "ZEFIR: embedded fastlock calibration is for a different board"
-    exit 0
-fi
+jq -e '.bank.format == 1' "$seed" >/dev/null
 
 umask 077
 mkdir -p "$storage/zefir"

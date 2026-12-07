@@ -35,6 +35,10 @@ jobs:
   agent:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    env:
+      GOOFY_MIXER_IF_MIN_HZ: ${{ vars.GOOFY_MIXER_IF_MIN_HZ || '70000000' }}
+      GOOFY_MIXER_IF_MAX_HZ: ${{ vars.GOOFY_MIXER_IF_MAX_HZ || '4000000000' }}
+      GOOFY_ANTENNA_BANDS_JSON: ${{ vars.GOOFY_ANTENNA_BANDS_JSON }}
     steps:
       - uses: actions/checkout@v6
       - name: Check lease startup and video ownership

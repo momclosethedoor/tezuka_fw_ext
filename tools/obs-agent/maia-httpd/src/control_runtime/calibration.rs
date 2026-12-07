@@ -15,6 +15,9 @@ pub(super) struct Cache {
     snapshot: Vec<String>,
     rx: Bank,
     tx: Bank,
+    optimized: Option<generated::OptimizedCatalog>,
+    lo_banks: BTreeMap<generated::LoBank,(fastlock_defaults::BankFile,bool)>,
+    selected_lo: Option<generated::LoBank>,
     core: Vec<generated::Tile>,
     grid: Vec<generated::Tile>,
     bands: Value,
@@ -23,7 +26,6 @@ pub(super) struct Cache {
     keep_tx: BTreeSet<u64>,
     compiled: Option<CompiledPlan>,
     fixed_profiles: bool,
-    default_bank: bool,
     bank_ready: bool,
     session_bank: Option<fastlock_defaults::BankFile>,
 }
@@ -56,6 +58,33 @@ fn calibrate(
     mut profile_ready: impl FnMut(),
 ) -> Result<(Bank, usize)> {
     let frequency = format!("{prefix}_frequency");
+    complete_profiles(keys,cache,stop,|requested| {
+        let hz = set_attr(&frequency, requested)?.parse::<u64>()?;
+        ensure!(hz.abs_diff(requested) <= 10,"{prefix} frequency readback {hz} for {requested}");
+        std::thread::sleep(Duration::from_millis(100));
+        for suffix in ["store", "save"] {
+            fs::write(Path::new(PHY).join(format!("{prefix}_fastlock_{suffix}")), "0")?;
+        }
+        let raw = attr(&format!("{prefix}_fastlock_save"))?;
+        let mut fields = raw.split_whitespace();
+        ensure!(fields.next() == Some("0"), "unexpected fastlock slot");
+        let bytes = fields.next().context("missing fastlock data")?.split(',')
+            .map(str::parse::<u8>).collect::<Result<Vec<_>, _>>()?;
+        ensure!(fields.next().is_none(), "invalid fastlock data");
+        let profile = (hz, bytes.try_into().map_err(|_| anyhow!("fastlock width"))?);
+        profile_ready();
+        Ok(profile)
+    },||{
+        let restored = set_attr(&frequency, old)?.parse::<u64>()?;
+        ensure!(restored.abs_diff(old) <= 10, "{prefix} restore mismatch");
+        Ok(())
+    })
+}
+
+fn complete_profiles(keys: &BTreeSet<u64>, cache: &Bank, stop: &AtomicBool,
+    mut tune: impl FnMut(u64) -> Result<(u64,[u8;16])>,
+    restore: impl FnOnce() -> Result<()>) -> Result<(Bank,usize)>
+{
     let mut result = Bank::new();
     let mut attempted = 0;
     let prepared = (|| -> Result<()> {
@@ -68,45 +97,134 @@ fn calibrate(
                 hit
             } else {
                 attempted += 1;
-                let hz = set_attr(&frequency, requested)?.parse::<u64>()?;
-                ensure!(
-                    hz.abs_diff(requested) <= 10,
-                    "{prefix} frequency readback {hz} for {requested}"
-                );
-                std::thread::sleep(Duration::from_millis(100));
-                for suffix in ["store", "save"] {
-                    fs::write(
-                        Path::new(PHY).join(format!("{prefix}_fastlock_{suffix}")),
-                        "0",
-                    )?;
-                }
-                let raw = attr(&format!("{prefix}_fastlock_save"))?;
-                let mut fields = raw.split_whitespace();
-                ensure!(fields.next() == Some("0"), "unexpected fastlock slot");
-                let bytes = fields
-                    .next()
-                    .ok_or_else(|| anyhow!("missing fastlock data"))?
-                    .split(',')
-                    .map(str::parse::<u8>)
-                    .collect::<Result<Vec<_>, _>>()?;
-                ensure!(fields.next().is_none(), "invalid fastlock data");
-                let profile = (hz, bytes.try_into().map_err(|_| anyhow!("fastlock width"))?);
-                profile_ready();
-                profile
+                tune(requested)?
             };
             result.insert(requested, profile);
         }
         Ok(())
     })();
     if attempted > 0 {
-        let restored = set_attr(&frequency, old)?.parse::<u64>()?;
-        ensure!(restored.abs_diff(old) <= 10, "{prefix} restore mismatch");
+        restore()?;
     }
     prepared?;
     Ok((result, attempted))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_missing_keys_are_calibrated_and_the_result_reuses_them() -> Result<()> {
+        let mut requests = Vec::new();
+        let keys = BTreeSet::from([70_000_000,80_000_000,90_000_000]);
+        let cache = Bank::from([(70_000_000,(70_000_000,[1;16])),
+            (90_000_000,(90_000_000,[3;16]))]);
+        let (updated,count) = complete_profiles(&keys,&cache,&AtomicBool::new(false),
+            |hz| { requests.push(hz); Ok((hz,[2;16])) },||Ok(()))?;
+        assert_eq!(requests,[80_000_000]);
+        assert_eq!(count,1);
+        assert_eq!(updated[&70_000_000],cache[&70_000_000]);
+        assert_eq!(complete_profiles(&keys,&updated,&AtomicBool::new(false),
+            |_|panic!("cached profile was tuned"),||panic!("untouched radio was restored"))?.1,0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_calibration_restores_the_original_frequency() {
+        let restored = std::cell::Cell::new(false);
+        let result = complete_profiles(&BTreeSet::from([70_000_000]),&Bank::new(),&AtomicBool::new(false),
+            |_|bail!("fixture tuning error"),||{restored.set(true);Ok(())});
+        assert!(result.is_err() && restored.get());
+    }
+}
+
 impl Cache {
+    pub fn lo_status(&self) -> Value {
+        let multiplier = generated::environment().map_or(2, |(_,multiplier)|multiplier);
+        json!({"selected":self.selected_lo,"banks":self.lo_banks.iter().map(|(key,(bank,saved))|
+            json!({"bank":key,"saved":saved,"rx_profiles":bank.rx.len(),"tx_profiles":bank.tx.len(),
+                "mixer_lo_hz":(key.pll_hz as i64+mixer_math::OFFSET)*multiplier}))
+            .collect::<Vec<_>>()})
+    }
+
+    pub fn lo_candidates(&self, state: &Value, range: [u64;2]) -> Result<Value> {
+        let catalog = self.optimized.as_ref().context("optimized catalog unavailable")?;
+        let (_,multiplier) = generated::environment()?;
+        let mut candidates = Vec::new();
+        for pll_hz in catalog.candidate_plls(range,generated::mixer_if(state)?)? {
+            let key = generated::LoBank {lo_hz:range[0],hi_hz:range[1],pll_hz}.validate()?;
+            if let Ok(tiles) = catalog.compile(&key.focused(state),Some(key),&self.rx) {
+                let (rx,tx) = profile_keys(&tiles);
+                candidates.push(json!({"bank":key,
+                    "mixer_lo_hz":(key.pll_hz as i64+mixer_math::OFFSET)*multiplier,
+                    "rx_needed":rx.iter().filter(|key|!self.rx.contains_key(key)).count(),
+                    "tx_needed":tx.iter().filter(|key|!self.tx.contains_key(key)).count()}));
+            }
+        }
+        candidates.sort_by_key(|item| (item["tx_needed"].as_u64().unwrap(),item["rx_needed"].as_u64().unwrap()));
+        Ok(json!({"rf_hz":range,"options":candidates}))
+    }
+
+    pub fn calibrate_lo(&mut self, state: &Value, shared: &Shared, key: generated::LoBank) -> Result<()> {
+        let key = key.validate()?;
+        ensure!(key.fits(generated::mixer_if(state)?)?, "mixer bank falls outside the useful IF range");
+        let signature = snapshot()?;
+        ensure!(self.bank_ready && self.snapshot == signature,
+            "prepare the default fastlock bank from settings first");
+        let catalog = self.optimized.as_ref().context("optimized catalog unavailable")?;
+        let focused = key.focused(state);
+        let tiles = catalog.compile(&focused,Some(key),&self.rx)?;
+        let (rx,tx) = profile_keys(&tiles);
+        ensure!(tx.len()==1 && tx.contains(&key.pll_hz),"mixer bank has no useful visits");
+        if self.lo_banks.get(&key).is_some_and(|(bank,_)|
+            rx.iter().all(|f|bank.rx.contains_key(f)) && tx.iter().all(|f|bank.tx.contains_key(f))) {
+            return Ok(());
+        }
+        let mut work = self.clone();
+        let (_,_) = work.prepare_tiles(&focused,shared,tiles,None,Instant::now(),cpu_ns()?,true)?;
+        ensure!(signature == snapshot()? && !shared.switch.load(Ordering::Acquire),
+            "radio changed during mixer bank preparation");
+        let conditions = fastlock_defaults::Conditions::read(signature)?;
+        let bank = fastlock_defaults::BankFile::new(conditions,
+            rx.iter().map(|key|(*key,work.rx[key])).collect(),
+            tx.iter().map(|key|(*key,work.tx[key])).collect())?;
+        work.lo_banks.insert(key,(bank,false));
+        *self = work;
+        Ok(())
+    }
+
+    pub fn select_lo(&mut self, key: Option<generated::LoBank>) -> Result<()> {
+        if let Some(key) = key {
+            let (bank,_) = self.lo_banks.get(&key).context("calibrate the mixer bank first")?;
+            ensure!(bank.compatible(&fastlock_defaults::Conditions::read(snapshot()?)?),
+                "mixer bank does not match the radio");
+            self.rx.extend(bank.rx.clone());
+            self.tx.extend(bank.tx.clone());
+        }
+        self.selected_lo = key;
+        self.compiled = None;
+        Ok(())
+    }
+
+    pub fn save_lo(&mut self, config: &fastlock_defaults::Config, key: generated::LoBank) -> Result<()> {
+        let (bank,saved) = self.lo_banks.get_mut(&key).context("calibrate the mixer bank first")?;
+        ensure!(bank.compatible(&fastlock_defaults::Conditions::read(snapshot()?)?),
+            "radio changed since mixer bank calibration");
+        *bank = config.save_lo(key,bank.clone())?;
+        *saved = true;
+        Ok(())
+    }
+
+    pub fn delete_lo(&mut self, config: &fastlock_defaults::Config, key: generated::LoBank) -> Result<()> {
+        config.delete_lo(key)?;
+        self.lo_banks.remove(&key);
+        if self.selected_lo == Some(key) {
+            self.select_lo(None)?;
+        }
+        Ok(())
+    }
+
     pub fn session_status(&self) -> Value {
         self.session_bank.as_ref().map_or_else(||json!({"state":"none"}), |bank|
             json!({"state":"ready","rx_profiles":bank.rx.len(),"tx_profiles":bank.tx.len()}))
@@ -169,26 +287,32 @@ impl Cache {
         if fixed_profiles {
             generated::fixed_profile_request(&mut full)?;
         }
-        let core = generated::core_tiles(&full)?;
-        let grid = if full["grid_27"] == true {
-            generated::working_grid(&full, &core)?
+        let optimized = if config.is_some() {
+            ensure!(fixed_profiles && full["xtg1_wait_ticks"].is_number(),
+                "default fastlock requires the managed optimized catalog");
+            Some(generated::optimized_catalog()?)
         } else {
-            Vec::new()
+            None
         };
-        let mut tiles = generated::catalog_profiles(&full, &core, &grid)?;
-        if config.is_some() {
-            let mut recipe_state = full.clone();
-            recipe_state["scan"]["antenna_bands"] = state["scan"]["antenna_bands"].clone();
-            if let Some(recipe) = generated::spur_tiles(&recipe_state)? {
-                tiles.extend(recipe);
-            }
-        }
+        let (core,grid,tiles) = if let Some(optimized) = &optimized {
+            (Vec::new(),Vec::new(),optimized.profiles().to_vec())
+        } else {
+            let core = generated::core_tiles(&full)?;
+            let grid = if full["grid_27"] == true {
+                generated::working_grid(&full, &core)?
+            } else {
+                Vec::new()
+            };
+            let tiles = generated::catalog_profiles(&full, &core, &grid)?;
+            (core,grid,tiles)
+        };
+        let primary_tiles = optimized.as_ref().map_or_else(||core.len(), |plan|plan.profiles().len());
         let mut cache = Self {
             snapshot: self.snapshot.clone(),
             rx: self.rx.clone(),
             tx: self.tx.clone(),
             fixed_profiles,
-            default_bank: config.is_some(),
+            optimized,
             ..Self::default()
         };
         let (preparation, default_status) = if let Some(config) = config {
@@ -225,8 +349,9 @@ impl Cache {
                         if missing_rx+missing_tx>0 {
                             warnings.push(json!({"code":"profiles_missing","rx":missing_rx,"tx":missing_tx}));
                         }
-                        cache.bank_ready = bank.compatible(&current) && missing_rx+missing_tx==0;
-                        let state = if cache.bank_ready {"ready"} else {"incompatible"};
+                        cache.bank_ready = bank.compatible(&current);
+                        let state = if !cache.bank_ready {"incompatible"}
+                            else if missing_rx+missing_tx>0 {"partial"} else {"ready"};
                         let status = bank.status(config,&current,state,warnings);
                         if cache.bank_ready {
                             cache.rx = bank.rx;
@@ -248,11 +373,17 @@ impl Cache {
                     cache.tx = bank.tx.clone();
                     cache.session_bank = Some(bank.clone());
                 }
+                cache.rx.retain(|key,_|rx.contains(key));
+                cache.tx.retain(|key,_|tx.contains(key));
+                if self.bank_ready && cache.bank_ready && self.snapshot == cache.snapshot {
+                    cache.rx.extend(self.rx.clone());
+                    cache.tx.extend(self.tx.clone());
+                }
                 let preparation = json!({"planner_version":2,"math_us":start.elapsed().as_micros() as u64,
                     "prepare_us":0,"rx_calibrated":0,"tx_calibrated":0,
                     "rx_required":rx.len(),"tx_required":tx.len(),"rx_catalog_count":cache.rx.len(),
-                    "rx_cached":if cache.bank_ready {rx.len()} else {0},
-                    "tx_cached":if cache.bank_ready {tx.len()} else {0},
+                    "rx_cached":rx.iter().filter(|key|cache.rx.contains_key(key)).count(),
+                    "tx_cached":tx.iter().filter(|key|cache.tx.contains_key(key)).count(),
                     "profile_bank_reused":cache.bank_ready});
                 (preparation,status)
             }
@@ -260,13 +391,23 @@ impl Cache {
             let (_, desc) = cache.prepare_tiles(&full,shared,tiles,None,start,cpu_start,true)?;
             (desc["preparation"].clone(),Value::Null)
         };
+        if let Some(config) = config && let Ok(current) = fastlock_defaults::Conditions::read(cache.snapshot.clone()) {
+            cache.lo_banks = config.lo_banks(&current).into_iter().map(|(key,bank)|(key,(bank,true))).collect();
+            cache.lo_banks.extend(self.lo_banks.iter().filter(|(_, (bank,saved))| !saved && bank.compatible(&current))
+                .map(|(key,value)|(*key,value.clone())));
+            let limits = generated::mixer_if(state)?;
+            if self.selected_lo.is_some_and(|key|cache.lo_banks.contains_key(&key)
+                && key.fits(limits).unwrap_or(false)) {
+                cache.select_lo(self.selected_lo)?;
+            }
+        }
         cache.core = core;
         cache.grid = grid;
         cache.bands = state["scan"]["antenna_bands"].clone();
         cache.mixer = full["scan"]["mixer"].clone();
         cache.keep_rx = cache.rx.keys().copied().collect();
         cache.keep_tx = cache.tx.keys().copied().collect();
-        let info = json!({"rf_intervals_hz":union,"profile_bounds_hz":profile_ranges,"primary_tiles":cache.core.len(),
+        let info = json!({"rf_intervals_hz":union,"profile_bounds_hz":profile_ranges,"primary_tiles":primary_tiles,
             "preparation":preparation,"default_fastlock":default_status,
             "rx_bandwidth_hz":attr("in_voltage_rf_bandwidth")?.parse::<u64>()?,
             "tx_powerdown":attr("out_altvoltage1_TX_LO_powerdown")?.parse::<u32>()?});
@@ -274,6 +415,9 @@ impl Cache {
     }
 
     fn tiles(&self, pending: &Value) -> Result<Vec<generated::Tile>> {
+        if let Some(optimized) = &self.optimized {
+            return optimized.compile(pending,self.selected_lo,&self.rx);
+        }
         if let Some(tiles) = generated::spur_tiles(pending)? {
             return Ok(tiles);
         }
@@ -332,12 +476,12 @@ impl Cache {
     }
 
     pub fn prepare(&mut self, pending: &Value, shared: &Shared) -> Result<(Vec<u8>, Value)> {
-        if self.default_bank {
+        if self.optimized.is_some() {
             ensure!(self.bank_ready && snapshot()?==self.snapshot && pending["scan"]["recalibrate"] != true,
                 "fastlock bank requires calibration from settings");
         }
         let refreshed;
-        let pending = if !self.default_bank && self.fixed_profiles
+        let pending = if self.optimized.is_none() && self.fixed_profiles
             && (pending["scan"]["recalibrate"] == true || !self.fixed_profiles_ready()?) {
             let (next, _) = Self::default().catalog(pending, shared,None,CatalogAction::Load)?;
             *self = next;
@@ -356,7 +500,8 @@ impl Cache {
             && pending["scan"].get("next_ranges").is_none();
         let mut plan_settings = pending["scan"].clone();
         plan_settings.as_object_mut().unwrap().remove("gain_db");
-        let key = json!([plan_settings,pending["grid_27"],pending["pl_timing_only"],
+        let key = json!([plan_settings,pending["hardware_profile"]["mixer_if_range_hz"],
+            pending["grid_27"],pending["pl_timing_only"],
             pending["xtg1_wait_ticks"],pending["catalog_policy"],pending["route"]["antenna"]]);
         if memoize && let Some(cached)=&self.compiled && cached.key==key && snapshot()?==self.snapshot
             && restore_frequencies()?==cached.restore && attr("out_altvoltage1_TX_LO_powerdown")? == "1" {
@@ -486,6 +631,10 @@ impl Cache {
         if let Some((state, following)) = next {
             ensure!(!tx.is_empty(), "managed NEXT requires a shared TX bank");
             let (staged, mut next_desc) = generated::encode(&following,&rx,&tx,restore,&state,tiles.len())?;
+            if self.optimized.is_some() {
+                ensure!(desc["sweep_wire_version"] == 1 && next_desc["sweep_wire_version"] == 1,
+                    "NEXT requires both optimized sweep phases in each map");
+            }
             let stride=(bytes.len()-200)/3;
             ensure!(bytes.len()==staged.len() && word(&staged,16)==word(&bytes,20)
                 && bytes[40..40+stride]==staged[40..40+stride]
@@ -497,8 +646,10 @@ impl Cache {
             desc["prepared_next"] = next_desc;
         }
         let rx_count = if catalog_only {rx.len() as u32} else {word(&bytes,4)};
-        self.rx.retain(|key,_|self.keep_rx.contains(key));
-        self.tx.retain(|key,_|self.keep_tx.contains(key));
+        if self.optimized.is_none() {
+            self.rx.retain(|key,_|self.keep_rx.contains(key));
+            self.tx.retain(|key,_|self.keep_tx.contains(key));
+        }
         self.rx.extend(rx);
         self.tx.extend(tx);
         desc["preparation"] = json!({"planner_version":2,"math_us":math_us+compile.elapsed().as_micros() as u64,

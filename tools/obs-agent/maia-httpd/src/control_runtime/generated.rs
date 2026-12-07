@@ -3,6 +3,8 @@ use mixer_math::{OFFSET, Tuning, choose};
 mod grid_bench;
 mod ram_spur;
 mod tx_schedule;
+pub(super) use ram_spur::{Catalog as OptimizedCatalog, LoBank, catalog as optimized_catalog,
+    factory_mixer_if,mixer_if,validate_mixer_if};
 
 pub(super) fn scan_rf_bounds() -> Result<[u64; 2]> {
     let lo = option_env!("GOOFY_SCAN_MIN_RF_HZ").unwrap_or("70000000").parse()?;
@@ -33,6 +35,7 @@ pub(super) struct Tile {
     pub tx: Option<Tuning>,
     muted_tx_pll: Option<i64>,
     recipe_if_range: Option<[i64; 2]>,
+    optimized: bool,
     pub rx: u64,
     notify: Option<u64>,
     hold: bool,
@@ -368,6 +371,7 @@ pub(super) fn core_tiles(state: &Value) -> Result<Vec<Tile>> {
             tiles.push(Tile {
                 muted_tx_pll: None,
                 recipe_if_range: None,
+                optimized: false,
                 rf: [lo, hi],
                 antenna,
                 tx,
@@ -548,8 +552,9 @@ pub(super) fn encode(
     let tx_rf_on = !tx.is_empty() && !timing_only;
     let tx_attenuation = state["scan"]["tx_attenuation_mdb"].as_u64().unwrap_or(30_000) as u32;
     let managed = tx_rf_on && state["xtg1_wait_ticks"].is_number();
-    let working_grid = state["grid_27"] == true && state["alternative"].is_null()
-        && state["scan"]["bench_overlap_hz"].is_null();
+    let optimized = tiles[0].optimized;
+    let working_grid = optimized || (state["grid_27"] == true && state["alternative"].is_null()
+        && state["scan"]["bench_overlap_hz"].is_null());
     let tail = 40 + 3 * stride;
     let mut bytes = vec![0; tail + 160];
     for (p, v) in [
@@ -704,10 +709,23 @@ pub(super) fn encode(
         "first_tx_pll_hz":first.or_else(|| (!txkeys.is_empty()).then_some(0)).map(|s|tx[&txkeys[s]].0),
         "tx_attenuation_mdb":tx_rf_on.then_some(tx_attenuation)});
     if working_grid {
-        grid_bench::validate_cover(&desc)?;
-        desc["sweep_geometry"] = json!({"half_pass_hz":27_000_000,"overlap_hz":9_000_000,
-            "max_step_hz":45_000_000,"phase_order":["A","B"]});
-        desc["sweep_wire_version"] = json!(1);
+        if optimized {
+            desc["unapplied_rf_ranges"] = json!(grid_bench::uncovered(&desc)?);
+        } else {
+            grid_bench::validate_cover(&desc)?;
+        }
+        let both_phases = ["main", "offset"].into_iter().all(|phase|
+            tiles.iter().any(|tile| !tile.transition_only && tile.grid.is_some_and(|(p,_)| p == phase)));
+        // Old Goofy clients require both phases for the sweep protocol.
+        // Its ordinary VIEW delivery can render a real single-phase crop.
+        if !optimized || (both_phases && state["alternative"].is_null()) {
+            desc["sweep_geometry"] = json!({"half_pass_hz":27_000_000,"overlap_hz":9_000_000,
+                "max_step_hz":45_000_000,"phase_order":["A","B"]});
+            desc["sweep_wire_version"] = json!(1);
+        }
+    }
+    if optimized {
+        desc["planner_source"] = json!("optimized_catalog");
     }
     Ok((bytes, desc))
 }

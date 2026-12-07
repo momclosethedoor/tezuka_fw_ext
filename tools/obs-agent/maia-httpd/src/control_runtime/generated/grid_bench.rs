@@ -163,12 +163,12 @@ fn covered_map(bounds: [u64; 2], visits: &[&(Tile, Vec<[u64; 2]>)]) -> Option<Ve
         .then(|| visits.iter().map(|(v, _)| v.clone()).collect())
 }
 
-fn intersection(a: [u64; 2], b: [u64; 2]) -> Option<[u64; 2]> {
+pub(super) fn intersection(a: [u64; 2], b: [u64; 2]) -> Option<[u64; 2]> {
     let clip = [a[0].max(b[0]), a[1].min(b[1])];
     (clip[0] < clip[1]).then_some(clip)
 }
 
-fn covers([mut cursor, end]: [u64; 2], spans: impl IntoIterator<Item = [u64; 2]>) -> bool {
+pub(super) fn covers([mut cursor, end]: [u64; 2], spans: impl IntoIterator<Item = [u64; 2]>) -> bool {
     let mut spans: Vec<_> = spans.into_iter().collect();
     spans.sort_unstable();
     for [lo, hi] in spans {
@@ -178,6 +178,20 @@ fn covers([mut cursor, end]: [u64; 2], spans: impl IntoIterator<Item = [u64; 2]>
         if cursor >= end { return true; }
     }
     false
+}
+
+pub(super) fn gaps([mut cursor,end]: [u64;2], mut spans: Vec<[u64;2]>) -> Vec<[u64;2]> {
+    spans.sort_unstable();
+    let mut gaps = Vec::new();
+    for [lo,hi] in spans {
+        if hi <= cursor { continue; }
+        if lo >= end { break; }
+        if lo > cursor { gaps.push([cursor,lo]); }
+        cursor = cursor.max(hi);
+        if cursor >= end { return gaps; }
+    }
+    if cursor < end { gaps.push([cursor,end]); }
+    gaps
 }
 
 pub(super) fn lobes(bounds: [u64;2], center: i64, offset: i64, side: i64, tone: Option<i64>)
@@ -211,7 +225,7 @@ pub(super) fn lobes_in_if(bounds: [u64;2], center: i64, offset: i64, side: i64, 
     clean
 }
 
-pub(super) fn validate_cover(desc: &Value) -> Result<()> {
+pub(super) fn uncovered(desc: &Value) -> Result<Vec<[u64;2]>> {
     let ranges = desc["requested_ranges"].as_array().unwrap();
     let mut covered = vec![Vec::new();ranges.len()];
     for p in desc["positions"].as_array().unwrap() {
@@ -222,16 +236,20 @@ pub(super) fn validate_cover(desc: &Value) -> Result<()> {
             }
         }
     }
-    for (r,mut intervals) in ranges.iter().zip(covered) {
+    let mut result = Vec::new();
+    for (r,intervals) in ranges.iter().zip(covered) {
         if r["enabled"] != true {continue;}
-        let mut cursor = r["lo_hz"].as_u64().unwrap();
+        let start = r["lo_hz"].as_u64().unwrap();
         let end = r["hi_hz"].as_u64().unwrap();
-        intervals.sort_unstable();
-        for [lo,hi] in intervals {
-            ensure!(lo <= cursor && hi <= end,"uncovered RF [{cursor},{lo}) after calibration");
-            cursor = cursor.max(hi);
-        }
-        ensure!(cursor == end,"uncovered RF [{cursor},{end}) after calibration");
+        ensure!(intervals.iter().all(|&[a,b]| start <= a && a < b && b <= end),
+            "capture extends outside requested RF [{start},{end})");
+        result.extend(gaps([start,end],intervals));
     }
+    Ok(result)
+}
+
+pub(super) fn validate_cover(desc: &Value) -> Result<()> {
+    let gaps = uncovered(desc)?;
+    ensure!(gaps.is_empty(), "uncovered RF {gaps:?} after calibration");
     Ok(())
 }
