@@ -100,7 +100,7 @@ jobs:
             cargo +1.94.0 check --locked --release --target armv7-unknown-linux-gnueabihf --manifest-path tools/obs-agent/maia-httpd/Cargo.toml --bin maia-httpd
           fi
           find tools/obs-agent/maia-httpd/src -type f -exec sha256sum '{}' + > agent-artifact/source-sha256.txt
-          sha256sum tools/obs-guard/obs-field1.c tools/obs-guard/obs-ffm1-iio.c tools/obs-guard/obs-field-{capture,egress,preview}.h tools/obs-guard/obs-fsb1-stream.h tools/obs-guard/obs-watch-{io,policy}.h >> agent-artifact/source-sha256.txt
+          sha256sum tools/obs-guard/obs-field1.c tools/obs-guard/obs-ffm1-iio.c tools/obs-guard/obs-field-{capture,egress,preview,pal-raster}.h tools/obs-guard/obs-fsb1-stream.h tools/obs-guard/obs-watch-{io,policy}.h >> agent-artifact/source-sha256.txt
           cp board/tezuka/nano/overlay_goofy/usr/sbin/goofy_lease.sh agent-artifact/
           cp board/tezuka/nano/overlay_goofy/usr/lib/goofy/video-ready.sh agent-artifact/
           cd agent-artifact

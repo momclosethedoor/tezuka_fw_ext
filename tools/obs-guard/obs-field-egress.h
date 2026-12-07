@@ -7,7 +7,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 
-enum { FIELD_QUEUE = 4, FIELD_META = 512, FIELD_SEND_SLICE = 64*1024, FIELD_SEND_DEADLINE_S = 1 };
+enum { FIELD_QUEUE = 4, FIELD_META = 768, FIELD_SEND_SLICE = 64*1024, FIELD_SEND_DEADLINE_S = 1 };
 enum field_message { FIELD_BEGIN, FIELD_DATA, FIELD_END };
 
 struct field_packet {

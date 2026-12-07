@@ -652,7 +652,8 @@ int main(int argc,char **argv)
                         if(sent==PREVIEW_WAIT && !expired && (!source_failure || end64<=history.consumed)) break;
                         terminal_status=sent==PREVIEW_WAIT?PREVIEW_LOST:sent;
                     }
-                    int closed=stream_end(&wire,&obs,&wat,terminal_status,&egress);
+                    int closed=stream_end(&wire,&obs,&wat,terminal_status,&egress,
+                                          !source_failure && !draining ? &history : NULL);
                     if(closed>0 && !expired) break;
                     if(closed!=0) {
                         field_abandon(&egress);
