@@ -1,6 +1,7 @@
 {
   "fastlock_defaults": {
     "path": "/mnt/jffs2/zefir/fastlock-defaults.json",
+    "factory_seed_path": "/usr/libexec/zefir/fastlock-seed.json",
     "temperature_warning_milli_c": 10000
   },
   "scan": {

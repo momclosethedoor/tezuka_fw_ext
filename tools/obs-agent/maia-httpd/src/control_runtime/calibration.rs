@@ -236,7 +236,9 @@ impl Cache {
         ensure!(bank.compatible(&current), "radio changed since fastlock calibration");
         let bank = config.save(bank.clone())?;
         self.session_bank = None;
-        Ok(bank.status(config,&current,"ready",Vec::new()))
+        let mut status = bank.status(config,&current,"ready",Vec::new());
+        status["source"] = json!("flash");
+        Ok(status)
     }
 
     fn fixed_profiles_ready(&self) -> Result<bool> {
@@ -339,27 +341,34 @@ impl Cache {
                 cache.tx.clear();
                 let loaded = (|| -> Result<_> {
                     cache.snapshot = snapshot()?;
-                    Ok((fastlock_defaults::Conditions::read(cache.snapshot.clone())?,config.load()?))
+                    let current = fastlock_defaults::Conditions::read(cache.snapshot.clone())?;
+                    let bank = config.load_for(&current,&rx,&tx);
+                    Ok((current,bank))
                 })();
                 let status = match loaded {
-                    Ok((current, Some(bank))) => {
-                        let missing_rx = rx.iter().filter(|key| !bank.rx.contains_key(*key)).count();
-                        let missing_tx = tx.iter().filter(|key| !bank.tx.contains_key(*key)).count();
-                        let mut warnings = Vec::new();
-                        if missing_rx+missing_tx>0 {
-                            warnings.push(json!({"code":"profiles_missing","rx":missing_rx,"tx":missing_tx}));
+                    Ok((current, fastlock_defaults::Loaded {bank,source,mut warnings})) => {
+                        if let Some(bank) = bank {
+                            let missing_rx = rx.iter().filter(|key| !bank.rx.contains_key(*key)).count();
+                            let missing_tx = tx.iter().filter(|key| !bank.tx.contains_key(*key)).count();
+                            if missing_rx+missing_tx>0 {
+                                warnings.push(json!({"code":"profiles_missing","rx":missing_rx,"tx":missing_tx}));
+                            }
+                            cache.bank_ready = bank.compatible(&current);
+                            let state = if !cache.bank_ready {"incompatible"}
+                                else if missing_rx+missing_tx>0 {"partial"} else {"ready"};
+                            let mut status = bank.status(config,&current,state,warnings);
+                            status["source"] = json!(source);
+                            if cache.bank_ready {
+                                cache.rx = bank.rx;
+                                cache.tx = bank.tx;
+                            }
+                            status
+                        } else if warnings.is_empty() {
+                            json!({"state":"missing","warnings":[{"code":"bank_missing"}]})
+                        } else {
+                            json!({"state":"unavailable","warnings":warnings})
                         }
-                        cache.bank_ready = bank.compatible(&current);
-                        let state = if !cache.bank_ready {"incompatible"}
-                            else if missing_rx+missing_tx>0 {"partial"} else {"ready"};
-                        let status = bank.status(config,&current,state,warnings);
-                        if cache.bank_ready {
-                            cache.rx = bank.rx;
-                            cache.tx = bank.tx;
-                        }
-                        status
                     }
-                    Ok((_,None)) => json!({"state":"missing","warnings":[{"code":"bank_missing"}]}),
                     Err(error) => json!({"state":"unavailable","warnings":[
                         {"code":"bank_unavailable","detail":format!("{error:#}")}]}),
                 };

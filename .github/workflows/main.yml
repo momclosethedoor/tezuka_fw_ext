@@ -25,6 +25,10 @@ on:
         description: "Build the ARM scan agent from this revision for the Nano image"
         type: boolean
         default: false
+      nano_fastlock_seed_sha256:
+        description: "SHA-256 of the specific factory fastlock bank to embed"
+        type: string
+        default: ""
 
 # Cancel in-progress dispatch runs on new dispatch of the same ref, but
 # never cancel a tag-push release build (a half-published release is worse
@@ -212,6 +216,16 @@ jobs:
           install -Dm755 zefir-arm/maia-httpd "$overlay/usr/bin/maia-delivery"
           install -Dm755 zefir-arm/obs-ffm1-iio "$overlay/usr/libexec/zefir/obs-ffm1-iio"
 
+      - name: Stage verified Nano factory calibration
+        if: matrix.board == 'nano' && inputs.nano_fastlock_seed_sha256 != ''
+        env:
+          ZEFIR_FASTLOCK_SEED_GZ_B64: ${{ secrets.ZEFIR_FASTLOCK_SEED_GZ_B64 }}
+          ZEFIR_EXPECTED_FASTLOCK_SHA256: ${{ inputs.nano_fastlock_seed_sha256 }}
+        run: |
+          python3 tools/stage-zefir-fastlock.py "$ZEFIR_EXPECTED_FASTLOCK_SHA256" \
+            tools/obs-agent/maia-httpd/src/control_runtime/generated/full_grid_recipe.json \
+            board/tezuka/nano/overlay_goofy/usr/libexec/zefir
+
       # Hashed on package version pins -- defconfig flag toggles
       # don't change tarball identity, so they shouldn't invalidate.
       - name: Restore Buildroot downloads
@@ -335,7 +349,9 @@ jobs:
 
       - name: Verify Nano firmware
         if: matrix.board == 'nano'
-        run: python3 tools/verify-zefir.py "${OUTPUT_DIR}/images/flash" zefir-arm
+        env:
+          ZEFIR_EXPECTED_FASTLOCK_SHA256: ${{ inputs.nano_fastlock_seed_sha256 }}
+        run: python3 tools/verify-zefir.py "${OUTPUT_DIR}/images/flash" zefir-arm "$ZEFIR_EXPECTED_FASTLOCK_SHA256"
 
       # Save phase. 'if cache-hit != true' avoids re-uploading
       # already-cached content and prevents duplicate entries on

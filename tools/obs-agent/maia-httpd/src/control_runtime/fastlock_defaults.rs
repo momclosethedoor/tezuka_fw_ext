@@ -20,6 +20,14 @@ const PLL_MODULUS: u64 = 8_388_593;
 pub(super) struct Config {
     path: PathBuf,
     temperature_warning_milli_c: u32,
+    #[serde(default)]
+    factory_seed_path: Option<PathBuf>,
+}
+
+pub(super) struct Loaded {
+    pub bank: Option<BankFile>,
+    pub source: Option<&'static str>,
+    pub warnings: Vec<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +162,8 @@ impl BankFile {
 impl Config {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(self.path.is_absolute() && self.path.file_name().is_some()
+            && self.factory_seed_path.as_ref().is_none_or(|path| path.is_absolute()
+                && path != &self.path && path != &self.recovery_path())
             && (1..=100_000).contains(&self.temperature_warning_milli_c), "invalid default fastlock settings");
         Ok(())
     }
@@ -169,9 +179,60 @@ impl Config {
         Ok(())
     }
 
-    pub(super) fn load(&self) -> Result<Option<BankFile>> {
-        self.check_storage()?;
-        Self::read_bank(&self.path)
+    fn recovery_path(&self) -> PathBuf {
+        self.path.with_extension("recovery.json")
+    }
+
+    pub(super) fn load_for(&self, current: &Conditions, rx: &std::collections::BTreeSet<u64>,
+                           tx: &std::collections::BTreeSet<u64>) -> Loaded {
+        let score = |bank: &BankFile| (
+            bank.compatible(current),
+            rx.iter().filter(|key|bank.rx.contains_key(*key)).count()
+                + tx.iter().filter(|key|bank.tx.contains_key(*key)).count(),
+        );
+        let complete = (true,rx.len() + tx.len());
+        let storage = self.check_storage();
+        let mut warnings = Vec::new();
+        if let Err(error) = &storage {
+            warnings.push(json!({"code":"bank_unavailable","source":"flash","detail":error.to_string()}));
+        }
+        let recovery = self.recovery_path();
+        let mut selected = None;
+        let mut primary_valid = false;
+        let mut recovery_sha = None;
+        for (source,path) in [
+            ("flash",storage.is_ok().then_some(self.path.as_path())),
+            ("recovery",storage.is_ok().then_some(recovery.as_path())),
+            ("factory",self.factory_seed_path.as_deref()),
+        ] {
+            let Some(path) = path else { continue };
+            match Self::read_bank(path) {
+                Ok(Some(bank)) => {
+                    if source == "flash" { primary_valid = true; }
+                    if source == "recovery" { recovery_sha = checksum(&bank).ok(); }
+                    if selected.as_ref().is_none_or(|(_, old)| score(&bank) > score(old)) {
+                        selected = Some((source,bank));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => warnings.push(json!({"code":"bank_unavailable","source":source,
+                    "detail":format!("{error:#}")})),
+            }
+        }
+        let (source,bank) = selected.unzip();
+        if let (Some(source),Some(bank)) = (source,&bank) && score(bank) == complete && storage.is_ok() {
+            let repair = if source != "flash" && !primary_valid {
+                self.write_default(bank)
+            } else if source == "flash" && checksum(bank).ok() != recovery_sha {
+                Self::write_checked(&recovery,bank)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = repair {
+                warnings.push(json!({"code":"bank_recovery_write_failed","detail":format!("{error:#}")}));
+            }
+        }
+        Loaded {bank,source,warnings}
     }
 
     fn read_bank(path: &Path) -> Result<Option<BankFile>> {
@@ -189,9 +250,44 @@ impl Config {
         Ok(Some(envelope.bank))
     }
 
-    pub(super) fn save(&self, bank: BankFile) -> Result<BankFile> {
+    pub(super) fn save(&self, mut bank: BankFile) -> Result<BankFile> {
         self.check_storage()?;
-        Self::write_bank(&self.path, bank)
+        bank.saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        self.write_default(&bank)?;
+        Ok(bank)
+    }
+
+    fn write_default(&self, bank: &BankFile) -> Result<()> {
+        // Write and verify a recovery copy before replacing the primary file.
+        Self::write_checked(&self.recovery_path(),bank)?;
+        Self::write_checked(&self.path,bank)
+    }
+
+    pub(super) fn collect_stale(&self) -> Result<usize> {
+        self.check_storage()?;
+        let mut removed = 0;
+        for dir in [self.path.parent().context("settings directory")?.to_owned(),self.lo_directory()] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let mut changed = false;
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.to_str().is_some_and(is_temporary_settings_file) && entry.file_type()?.is_file() {
+                    fs::remove_file(entry.path())?;
+                    changed = true;
+                    removed += 1;
+                }
+            }
+            if changed {
+                #[cfg(unix)]
+                File::open(dir)?.sync_all()?;
+            }
+        }
+        Ok(removed)
     }
 
     fn lo_directory(&self) -> PathBuf {
@@ -252,12 +348,29 @@ impl Config {
     }
 
     fn write_bank(path: &Path, mut bank: BankFile) -> Result<BankFile> {
-        bank.validate()?;
         bank.saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let envelope = Envelope { sha256: checksum(&bank)?, bank };
-        write_atomic(path,&serde_json::to_vec(&envelope)?)?;
-        Ok(envelope.bank)
+        Self::write_checked(path,&bank)?;
+        Ok(bank)
     }
+
+    fn write_checked(path: &Path, bank: &BankFile) -> Result<()> {
+        bank.validate()?;
+        let envelope = Envelope { sha256: checksum(bank)?, bank:bank.clone() };
+        write_atomic(path,&serde_json::to_vec(&envelope)?)?;
+        let readback = Self::read_bank(path)?.context("saved bank was not found on readback")?;
+        ensure!(checksum(&readback)? == envelope.sha256, "fastlock readback checksum mismatch");
+        Ok(())
+    }
+}
+
+fn is_temporary_settings_file(name: &str) -> bool {
+    if let Some(suffix) = name.strip_prefix(".fastlock-seed.") {
+        return suffix.len() == 6 && suffix.bytes().all(|b|b.is_ascii_alphanumeric());
+    }
+    let Some((pid,clock)) = name.strip_prefix(".settings-").or_else(||name.strip_prefix(".fastlock-"))
+        .and_then(|suffix|suffix.strip_suffix(".tmp")).and_then(|suffix|suffix.split_once('-'))
+    else { return false };
+    pid.parse::<u32>().is_ok() && clock.parse::<u128>().is_ok()
 }
 
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -320,7 +433,8 @@ mod tests {
     fn mixer_banks_round_trip_separately_and_require_the_same_radio() -> Result<()> {
         let directory = std::env::temp_dir().join(format!(
             "zefir-lo-test-{}-{}",std::process::id(),super::super::clock_ns()));
-        let config = Config { path:directory.join("defaults.json"),temperature_warning_milli_c:10_000 };
+        let config = Config { path:directory.join("defaults.json"),temperature_warning_milli_c:10_000,
+            factory_seed_path:None };
         let key = super::super::generated::LoBank {lo_hz:9_050_000_000,hi_hz:9_095_000_000,
             pll_hz:4_480_000_000};
         let mut prepared = bank();
@@ -328,7 +442,7 @@ mod tests {
         words[0]=112;
         prepared.tx.insert(key.pll_hz,(key.pll_hz,words));
         let stored=config.save_lo(key,prepared)?;
-        assert!(config.load()?.is_none());
+        assert!(Config::read_bank(&config.path)?.is_none());
         assert_eq!(config.lo_banks(&conditions(30_000))[&key].tx,stored.tx);
         let mut other=conditions(20_000);
         other.radio.board_id="another-board".into();
@@ -342,20 +456,59 @@ mod tests {
     }
 
     #[test]
-    fn saved_bank_round_trip_rejects_corruption_and_preserves_last_good_bank() {
+    fn corrupted_primary_recovers_from_flash_and_then_factory() -> Result<()> {
         let directory = std::env::temp_dir().join(format!(
             "zefir-fastlock-test-{}-{}",std::process::id(),super::super::clock_ns()));
-        let config = Config { path: directory.join("bank.json"), temperature_warning_milli_c:10_000 };
-        assert!(config.load().unwrap().is_none());
-        let good = config.save(bank()).unwrap();
+        let factory = directory.join("factory.json");
+        let config = Config { path: directory.join("bank.json"), temperature_warning_milli_c:10_000,
+            factory_seed_path:Some(factory.clone()) };
+        let rx = std::collections::BTreeSet::from([6_000_000_000]);
+        let tx = std::collections::BTreeSet::new();
+        let current = conditions(20_000);
+        assert!(config.load_for(&current,&rx,&tx).bank.is_none());
+        let good = config.save(bank())?;
         let mut invalid = bank();
         invalid.rx.get_mut(&6_000_000_000).unwrap().1[0] = 149;
         assert!(config.save(invalid).is_err());
-        assert_eq!(config.load().unwrap().unwrap().rx,good.rx);
-        let text = fs::read_to_string(&config.path).unwrap();
-        fs::write(&config.path,text.replacen("pluto-fixture","pluto-altered",1)).unwrap();
-        assert!(config.load().is_err());
-        fs::remove_file(&config.path).unwrap();
-        fs::remove_dir(&directory).unwrap();
+        assert_eq!(config.load_for(&current,&rx,&tx).bank.unwrap().rx,good.rx);
+        fs::write(&config.path,b"{\"bank\":\"bad\0data\"}")?;
+        let recovered = config.load_for(&current,&rx,&tx);
+        assert_eq!(recovered.source,Some("recovery"));
+        assert_eq!(recovered.warnings[0]["source"],"flash");
+        assert_eq!(Config::read_bank(&config.path)?.unwrap().rx,good.rx);
+        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("flash"));
+        fs::write(&config.path,b"bad")?;
+        fs::write(&config.recovery_path(),b"bad")?;
+        Config::write_checked(&factory,&good)?;
+        let mut incompatible = current.clone();
+        incompatible.radio.refclk_hz[1] = 40_000_000;
+        assert!(!config.load_for(&incompatible,&rx,&tx).bank.unwrap().compatible(&incompatible));
+        assert_eq!(fs::read(&config.path)?,b"bad");
+        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("factory"));
+        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("flash"));
+        fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn startup_collection_removes_only_known_temporary_files() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "zefir-cleanup-test-{}-{}",std::process::id(),super::super::clock_ns()));
+        let config = Config {path:directory.join("bank.json"),temperature_warning_milli_c:10_000,
+            factory_seed_path:None};
+        config.save(bank())?;
+        fs::create_dir(config.lo_directory())?;
+        fs::write(directory.join(".settings-6-88.tmp"),b"interrupted")?;
+        fs::write(directory.join(".fastlock-seed.aB1234"),b"interrupted")?;
+        fs::write(config.lo_directory().join(".fastlock-9-27.tmp"),b"interrupted")?;
+        fs::write(directory.join(".settings-not-ours.tmp"),b"other")?;
+        fs::write(config.lo_directory().join("9050000000-9095000000-4480000000.json"),b"saved")?;
+        assert_eq!(config.collect_stale()?,3);
+        assert_eq!(config.collect_stale()?,0);
+        assert!(config.recovery_path().is_file() && config.path.is_file());
+        assert!(directory.join(".settings-not-ours.tmp").is_file());
+        assert!(config.lo_directory().join("9050000000-9095000000-4480000000.json").is_file());
+        fs::remove_dir_all(&directory)?;
+        Ok(())
     }
 }

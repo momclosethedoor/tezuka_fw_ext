@@ -3054,6 +3054,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     let legacy_antennas = c.output.join("antennas.json");
     let mut hardware_factory = Value::Null;
     let mut hardware_user = hardware_profile::Profile::default();
+    let mut storage_cleanup = Value::Null;
     if catalog_policy {
         if c.scan["antenna_bands"].is_null() {
             c.scan["antenna_bands"] = json!({"0":[[50_000_000u64,7_000_000_000u64]],
@@ -3063,6 +3064,13 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
             c.scan["mixer"] = json!({"pll_range_hz":[2_250_000_000u64,4_500_000_000u64]});
         }
         if let Some(config) = &c.fastlock_defaults {
+            storage_cleanup = match config.collect_stale() {
+                Ok(removed) => json!({"temporary_files_removed":removed}),
+                Err(error) => {
+                    tracing::warn!(%error,"could not collect stale settings files");
+                    json!({"error":format!("{error:#}")})
+                }
+            };
             if let Some(bands) = option_env!("GOOFY_ANTENNA_BANDS_JSON").filter(|bands| !bands.trim().is_empty()) {
                 let bands = parse_antenna_bands(&serde_json::from_str(bands)?)?;
                 ensure!(!bands.is_empty(),"factory antenna table required");
@@ -3239,6 +3247,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "scan_bounds":bounds});
     initial["xtg1_wait_ticks"] = json!(xtg1);
     if c.fastlock_defaults.is_some() {
+        initial["hardware_storage_cleanup"] = storage_cleanup;
         initial["hardware_factory"] = hardware_factory;
         hardware_user.apply(&mut initial);
         initial["default_fastlock"] = json!({"state":"checking","warnings":[]});
