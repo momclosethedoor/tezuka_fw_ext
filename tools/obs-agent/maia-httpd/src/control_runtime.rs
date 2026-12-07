@@ -3407,7 +3407,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
         "roi":c.roi.is_some(),"roi_exact_bins":c.roi.is_some(),"scan_roi_only":c.roi.is_some(),
         "loop_grid_config":obn5&&c.roi.is_some(),
-        "resident_field":c.resident_field.is_some(),"field_point_focus":c.resident_field.is_some(),"video_profiles":obn5,
+        "resident_field":c.resident_field.is_some(),"video_profiles":obn5,
         "video_spectrum":obn5 && regs.read(0xe4)==2,
         "video_manual_tx":demod_tx,
         "view_power_revision":if obn5 {regs.read(0xe4)} else {1},
@@ -3425,6 +3425,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["fastlock_session"] = json!(c.fastlock_defaults.is_some());
     capabilities["host_fastlock_banks"] = json!(c.fastlock_defaults.is_some());
     capabilities["lo_banks"] = json!(c.fastlock_defaults.is_some());
+    capabilities["field_point_focus"] = json!(c.resident_field.is_some());
     capabilities["lo_bank_delete"] = capabilities["lo_banks"].clone();
     capabilities["hardware_profile"] = capabilities["lo_banks"].clone();
     let listener = tokio::net::TcpListener::bind(listen).await?;
