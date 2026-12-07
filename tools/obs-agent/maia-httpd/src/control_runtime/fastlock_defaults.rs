@@ -1,4 +1,4 @@
-//! Board-local default bank. Persist only on an explicit settings command.
+//! Factory fastlock and validation of calibration transfers from the host.
 use super::{attr, calibration::Bank};
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::digest::{SHA256, digest};
@@ -104,10 +104,33 @@ pub(super) struct BankFile {
     pub tx: Bank,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Envelope {
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Envelope {
     bank: BankFile,
     sha256: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Transfer {
+    pub scope: Option<super::generated::LoBank>,
+    pub calibration: Envelope,
+}
+
+impl Envelope {
+    pub(super) fn verified(&self) -> Result<&BankFile> {
+        ensure!(checksum(&self.bank)? == self.sha256,"fastlock checksum mismatch");
+        self.bank.validate()?;
+        Ok(&self.bank)
+    }
+
+    pub(super) fn digest(&self) -> &str { &self.sha256 }
+
+    fn new(bank: BankFile) -> Result<Self> {
+        bank.validate()?;
+        Ok(Self {sha256:checksum(&bank)?,bank})
+    }
 }
 
 fn checksum(data: &BankFile) -> Result<String> {
@@ -129,7 +152,8 @@ fn validate_profiles(bank: &Bank, reference: u64) -> Result<()> {
 
 impl BankFile {
     pub(super) fn new(conditions: Conditions, rx: Bank, tx: Bank) -> Result<Self> {
-        let bank = Self { format: FORMAT, saved_unix_s: 0, conditions, rx, tx };
+        let saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let bank = Self { format: FORMAT, saved_unix_s, conditions, rx, tx };
         bank.validate()?;
         Ok(bank)
     }
@@ -146,6 +170,12 @@ impl BankFile {
 
     pub(super) fn compatible(&self, current: &Conditions) -> bool {
         self.conditions.matches_radio(current)
+    }
+
+    pub(super) fn transfer(&self, scope: Option<super::generated::LoBank>) -> Result<Transfer> {
+        let mut bank = self.clone();
+        bank.conditions.radio.board_id.clear();
+        Ok(Transfer {scope,calibration:Envelope::new(bank)?})
     }
 
     pub(super) fn status(&self, config: &Config, current: &Conditions, status: &str,
@@ -179,40 +209,13 @@ impl Config {
         Ok(())
     }
 
-    pub(super) fn load_for(&self, current: &Conditions, rx: &std::collections::BTreeSet<u64>,
-                           tx: &std::collections::BTreeSet<u64>) -> Loaded {
-        let score = |bank: &BankFile| (
-            bank.compatible(current),
-            rx.iter().filter(|key|bank.rx.contains_key(*key)).count()
-                + tx.iter().filter(|key|bank.tx.contains_key(*key)).count(),
-        );
-        let complete = (true,rx.len() + tx.len());
-        let storage = self.check_storage();
-        let mut warnings = Vec::new();
-        if let Err(error) = &storage {
-            warnings.push(json!({"code":"bank_unavailable","source":"flash","detail":error.to_string()}));
+    pub(super) fn load_factory(&self) -> Loaded {
+        let result = self.factory_seed_path.as_deref().map_or(Ok(None),Self::read_bank);
+        match result {
+            Ok(bank) => Loaded {source:bank.as_ref().map(|_|"factory"),bank,warnings:Vec::new()},
+            Err(error) => Loaded {bank:None,source:None,warnings:vec![
+                json!({"code":"bank_unavailable","source":"factory","detail":format!("{error:#}")})]},
         }
-        let mut selected = None;
-        for (source,path) in [
-            ("flash",storage.is_ok().then_some(self.path.as_path())),
-            ("factory",self.factory_seed_path.as_deref()),
-        ] {
-            let Some(path) = path else { continue };
-            match Self::read_bank(path) {
-                Ok(Some(bank)) => {
-                    let ready = score(&bank) == complete;
-                    if selected.as_ref().is_none_or(|(_, old)| score(&bank) > score(old)) {
-                        selected = Some((source,bank));
-                    }
-                    if ready { break; }
-                }
-                Ok(None) => {}
-                Err(error) => warnings.push(json!({"code":"bank_unavailable","source":source,
-                    "detail":format!("{error:#}")})),
-            }
-        }
-        let (source,bank) = selected.unzip();
-        Loaded {bank,source,warnings}
     }
 
     fn read_bank(path: &Path) -> Result<Option<BankFile>> {
@@ -225,14 +228,8 @@ impl Config {
         file.take(MAX_FILE_BYTES+1).read_to_end(&mut data)?;
         ensure!(data.len() as u64<=MAX_FILE_BYTES,"fastlock bank too large");
         let envelope: Envelope = serde_json::from_slice(&data)?;
-        ensure!(checksum(&envelope.bank)?==envelope.sha256,"default fastlock checksum mismatch");
-        envelope.bank.validate()?;
+        envelope.verified()?;
         Ok(Some(envelope.bank))
-    }
-
-    pub(super) fn save(&self, bank: BankFile) -> Result<BankFile> {
-        self.check_storage()?;
-        Self::write_bank(&self.path,bank)
     }
 
     pub(super) fn collect_stale(&self) -> Result<usize> {
@@ -270,66 +267,6 @@ impl Config {
         self.path.with_file_name("hardware-profile.json")
     }
 
-    fn lo_path(&self, key: super::generated::LoBank) -> PathBuf {
-        self.lo_directory().join(format!("{}-{}-{}.json",key.lo_hz,key.hi_hz,key.pll_hz))
-    }
-
-    pub(super) fn save_lo(&self, key: super::generated::LoBank, bank: BankFile) -> Result<BankFile> {
-        self.check_storage()?;
-        key.validate()?;
-        ensure!(bank.tx.contains_key(&key.pll_hz), "missing mixer bank PLL profile");
-        Self::write_bank(&self.lo_path(key), bank)
-    }
-
-    pub(super) fn delete_lo(&self, key: super::generated::LoBank) -> Result<()> {
-        self.check_storage()?;
-        key.validate()?;
-        let path = self.lo_path(key);
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                #[cfg(unix)]
-                File::open(self.lo_directory())?.sync_all()?;
-                Ok(())
-            }
-            Err(error) if error.kind()==ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub(super) fn lo_banks(&self, current: &Conditions)
-        -> std::collections::BTreeMap<super::generated::LoBank, BankFile>
-    {
-        let mut banks = std::collections::BTreeMap::new();
-        if self.check_storage().is_err() { return banks; }
-        let Ok(entries) = fs::read_dir(self.lo_directory()) else { return banks };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name|name.to_str())
-                .and_then(|name|name.strip_suffix(".json")) else { continue };
-            let mut fields = name.split('-').map(str::parse::<u64>);
-            let (Some(Ok(lo_hz)),Some(Ok(hi_hz)),Some(Ok(pll_hz)),None) =
-                (fields.next(),fields.next(),fields.next(),fields.next()) else { continue };
-            let key = super::generated::LoBank {lo_hz,hi_hz,pll_hz};
-            if key.validate().is_ok() && let Ok(Some(bank)) = Self::read_bank(&path)
-                && bank.compatible(current) && bank.tx.contains_key(&key.pll_hz)
-            {
-                banks.insert(key,bank);
-            }
-        }
-        banks
-    }
-
-    fn write_bank(path: &Path, mut bank: BankFile) -> Result<BankFile> {
-        bank.saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        Self::write_validated(path,&bank)?;
-        Ok(bank)
-    }
-
-    fn write_validated(path: &Path, bank: &BankFile) -> Result<()> {
-        bank.validate()?;
-        let envelope = Envelope { sha256: checksum(bank)?, bank:bank.clone() };
-        write_atomic(path,&serde_json::to_vec(&envelope)?)
-    }
 }
 
 fn is_temporary_settings_file(name: &str) -> bool {
@@ -399,59 +336,44 @@ mod tests {
     }
 
     #[test]
-    fn mixer_banks_round_trip_separately_and_require_the_same_radio() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "zefir-lo-test-{}-{}",std::process::id(),super::super::clock_ns()));
-        let config = Config { path:directory.join("defaults.json"),temperature_warning_milli_c:10_000,
-            factory_seed_path:None };
+    fn mixer_bank_transfer_preserves_scope_and_checks_integrity() -> Result<()> {
         let key = super::super::generated::LoBank {lo_hz:9_050_000_000,hi_hz:9_095_000_000,
             pll_hz:4_480_000_000};
         let mut prepared = bank();
         let mut words = prepared.rx[&6_000_000_000].1;
         words[0]=112;
         prepared.tx.insert(key.pll_hz,(key.pll_hz,words));
-        let stored=config.save_lo(key,prepared)?;
-        assert!(Config::read_bank(&config.path)?.is_none());
-        assert_eq!(config.lo_banks(&conditions(30_000))[&key].tx,stored.tx);
+        let stored = prepared.transfer(Some(key))?;
+        let mut read: Transfer = serde_json::from_slice(&serde_json::to_vec(&stored)?)?;
+        assert_eq!(read.scope,Some(key));
+        assert_eq!(read.calibration.verified()?.tx,prepared.tx);
         let mut other=conditions(20_000);
         other.radio.board_id="another-board".into();
-        assert_eq!(config.lo_banks(&other)[&key].tx,stored.tx);
-        assert!(stored.conditions.warnings(&other,10_000).is_empty());
-        config.delete_lo(key)?;
-        config.delete_lo(key)?;
-        assert!(config.lo_banks(&other).is_empty());
-        fs::remove_dir_all(directory)?;
+        assert!(read.calibration.verified()?.compatible(&other));
+        read.calibration.bank.tx.clear();
+        assert!(read.calibration.verified().is_err());
         Ok(())
     }
 
     #[test]
-    fn a_bad_user_bank_falls_back_to_factory_without_being_rewritten() -> Result<()> {
+    fn startup_loads_only_the_factory_bank_and_does_not_touch_legacy_user_files() -> Result<()> {
         let directory = std::env::temp_dir().join(format!(
             "zefir-fastlock-test-{}-{}",std::process::id(),super::super::clock_ns()));
         let factory = directory.join("factory.json");
         let config = Config { path: directory.join("bank.json"), temperature_warning_milli_c:10_000,
             factory_seed_path:Some(factory.clone()) };
-        let rx = std::collections::BTreeSet::from([6_000_000_000]);
-        let tx = std::collections::BTreeSet::new();
-        let current = conditions(20_000);
-        assert!(config.load_for(&current,&rx,&tx).bank.is_none());
-        let good = config.save(bank())?;
-        Config::write_validated(&factory,&good)?;
-        let mut invalid = bank();
-        invalid.rx.get_mut(&6_000_000_000).unwrap().1[0] = 149;
-        assert!(config.save(invalid).is_err());
-        assert_eq!(config.load_for(&current,&rx,&tx).bank.unwrap().rx,good.rx);
-        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("flash"));
+        let good = bank();
+        write_atomic(&config.path,&serde_json::to_vec(&Envelope::new(good.clone())?)?)?;
+        assert!(config.load_factory().bank.is_none());
+        write_atomic(&factory,&serde_json::to_vec(&Envelope::new(good.clone())?)?)?;
+        assert_eq!(config.load_factory().bank.unwrap().rx,good.rx);
         fs::write(&config.path,b"{\"bank\":\"bad\0data\"}")?;
-        let recovered = config.load_for(&current,&rx,&tx);
+        let recovered = config.load_factory();
         assert_eq!(recovered.source,Some("factory"));
-        assert_eq!(recovered.warnings[0]["source"],"flash");
+        assert!(recovered.warnings.is_empty());
         assert_eq!(fs::read(&config.path)?,b"{\"bank\":\"bad\0data\"}");
-        let mut incompatible = current.clone();
-        incompatible.radio.refclk_hz[1] = 40_000_000;
-        assert!(!config.load_for(&incompatible,&rx,&tx).bank.unwrap().compatible(&incompatible));
         fs::remove_file(&config.path)?;
-        assert_eq!(config.load_for(&current,&rx,&tx).source,Some("factory"));
+        assert_eq!(config.load_factory().source,Some("factory"));
         assert!(!config.path.exists());
         fs::remove_dir_all(&directory)?;
         Ok(())
@@ -463,7 +385,7 @@ mod tests {
             "zefir-cleanup-test-{}-{}",std::process::id(),super::super::clock_ns()));
         let config = Config {path:directory.join("bank.json"),temperature_warning_milli_c:10_000,
             factory_seed_path:None};
-        config.save(bank())?;
+        write_atomic(&config.path,b"existing profile")?;
         fs::create_dir(config.lo_directory())?;
         fs::write(directory.join(".settings-6-88.tmp"),b"interrupted")?;
         fs::write(directory.join(".fastlock-seed.aB1234"),b"interrupted")?;
