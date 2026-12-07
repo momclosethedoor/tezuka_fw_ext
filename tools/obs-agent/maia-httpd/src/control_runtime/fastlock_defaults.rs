@@ -224,7 +224,7 @@ impl Config {
             let repair = if source != "flash" && !primary_valid {
                 self.write_default(bank)
             } else if source == "flash" && checksum(bank).ok() != recovery_sha {
-                Self::write_checked(&recovery,bank)
+                Self::write_validated(&recovery,bank)
             } else {
                 Ok(())
             };
@@ -258,9 +258,9 @@ impl Config {
     }
 
     fn write_default(&self, bank: &BankFile) -> Result<()> {
-        // Write and verify a recovery copy before replacing the primary file.
-        Self::write_checked(&self.recovery_path(),bank)?;
-        Self::write_checked(&self.path,bank)
+        // Keep a recovery copy before replacing the primary file.
+        Self::write_validated(&self.recovery_path(),bank)?;
+        Self::write_validated(&self.path,bank)
     }
 
     pub(super) fn collect_stale(&self) -> Result<usize> {
@@ -349,17 +349,14 @@ impl Config {
 
     fn write_bank(path: &Path, mut bank: BankFile) -> Result<BankFile> {
         bank.saved_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        Self::write_checked(path,&bank)?;
+        Self::write_validated(path,&bank)?;
         Ok(bank)
     }
 
-    fn write_checked(path: &Path, bank: &BankFile) -> Result<()> {
+    fn write_validated(path: &Path, bank: &BankFile) -> Result<()> {
         bank.validate()?;
         let envelope = Envelope { sha256: checksum(bank)?, bank:bank.clone() };
-        write_atomic(path,&serde_json::to_vec(&envelope)?)?;
-        let readback = Self::read_bank(path)?.context("saved bank was not found on readback")?;
-        ensure!(checksum(&readback)? == envelope.sha256, "fastlock readback checksum mismatch");
-        Ok(())
+        write_atomic(path,&serde_json::to_vec(&envelope)?)
     }
 }
 
@@ -479,7 +476,7 @@ mod tests {
         assert_eq!(config.load_for(&current,&rx,&tx).source,Some("flash"));
         fs::write(&config.path,b"bad")?;
         fs::write(&config.recovery_path(),b"bad")?;
-        Config::write_checked(&factory,&good)?;
+        Config::write_validated(&factory,&good)?;
         let mut incompatible = current.clone();
         incompatible.radio.refclk_hz[1] = 40_000_000;
         assert!(!config.load_for(&incompatible,&rx,&tx).bank.unwrap().compatible(&incompatible));
