@@ -135,6 +135,12 @@ def main(images, agent):
     owner = json.loads(files['usr/libexec/zefir/owner.json'][1])
     assert owner['fastlock_defaults']['path'] == '/mnt/jffs2/zefir/fastlock-defaults.json'
     assert owner['fastlock_defaults']['temperature_warning_milli_c'] == 10000
+    seed = 'usr/libexec/zefir/fastlock-seed'
+    assert (seed + '.json' in files) == (seed + '.sha256' in files)
+    if seed + '.json' in files:
+        seed_data = files[seed + '.json'][1]
+        assert files[seed + '.sha256'][1] == (
+            hashlib.sha256(seed_data).hexdigest().encode() + b'  fastlock-seed.json\n')
     init = files['etc/init.d/S60maia-httpd'][1]
     early_mode, early_init = files['etc/init.d/S20zefir-radio']
     assert early_mode & 0o111 and b'S60maia-httpd setup-radio' in early_init
@@ -144,6 +150,8 @@ def main(images, agent):
     assert init.index(b'sh ./guard-rebind.sh --first-probe') < init.index(b'insmod ./xilinx-xadc.ko')
     assert init.index(b'require_radio_attr in_voltage_sampling_frequency 61440000') < init.index(
         b'printf \'%s\\n\' OBS_READY')
+    assert init.index(b'sh ./import-fastlock-seed.sh') < init.index(b'exec /usr/bin/maia-delivery')
+    assert b'ln "$scratch" "$destination"' in files['usr/libexec/zefir/import-fastlock-seed.sh'][1]
     assert prepare.index(b'devmem 0x7c460008 32 0') < prepare.index(b'devmem 0x7c460050')
     assert b'ready_dir=/tmp/pl-uart-obs-session' in init
     readiness = init.index(b'printf \'%s\\n\' OBS_READY')

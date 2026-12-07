@@ -65,6 +65,9 @@ prepare_radio() {
     rm -f "$ready_dir/phase"
     setup_hardware
     if jq -e '.fastlock_defaults != null' "$payload/owner.json" >/dev/null; then
+        if ! sh ./import-fastlock-seed.sh; then
+            echo "ZEFIR: could not install embedded fastlock calibration" >&2
+        fi
         echo 0 > /sys/kernel/debug/iio/iio:device0/adi,rx-fastlock-pincontrol-enable
         echo 0 > /sys/kernel/debug/iio/iio:device0/adi,tx-fastlock-pincontrol-enable
     else
