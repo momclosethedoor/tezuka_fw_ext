@@ -3,6 +3,7 @@ use super::{FS, Registers, put, put_hz, word};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -54,6 +55,18 @@ pub(super) struct Plan {
     summary: Value,
 }
 
+// Use the same nominal 10 MHz viewing window as the watch preview.
+const WATCH_HALF_HZ: u64 = 5_000_000;
+
+fn viewing_margin(row: &Value, hz: u64) -> Option<(u64, u64)> {
+    let segments = row["rf_ranges"].as_array()?;
+    segments.iter().filter_map(|segment| {
+        let left = hz.checked_sub(segment[0].as_u64()?)?;
+        let right = segment[1].as_u64()?.checked_sub(hz)?;
+        Some((left.min(WATCH_HALF_HZ) + right.min(WATCH_HALF_HZ), left.min(right)))
+    }).max()
+}
+
 impl Plan {
     pub(super) fn compile(rows: &mut [u8], desc: &Value, targets: &[Target], revision: u64,
         joint_rows: bool) -> Result<Self> {
@@ -73,14 +86,12 @@ impl Plan {
         for target in targets {
             let hz = target.lo_hz + (target.hi_hz - target.lo_hz)/2;
             for phase in ["A", "B"] {
-                let Some((_, index, offset)) = positions.iter().enumerate().filter_map(|(index, row)| {
+                let Some((_, _, _, index, offset)) = positions.iter().enumerate().filter_map(|(index, row)| {
                     if row["rx_available"]!=true || row["transition_only"]==true || row["sweep_phase"]!=phase
                         || occupied.contains(&index) { return None; }
-                    let covers = row["rf_ranges"].as_array()?.iter().any(|bounds|
-                        bounds[0].as_u64().is_some_and(|lo| lo <= hz)
-                         && bounds[1].as_u64().is_some_and(|hi| hi >= hz));
+                    let (covered, clearance) = viewing_margin(row, hz)?;
                     let offset = row["side_sign"].as_i64()? * (hz as i64-row["rf_center_hz"].as_i64()?);
-                    covers.then_some((offset.unsigned_abs(),index,offset))
+                    Some((Reverse(covered), Reverse(clearance), offset.unsigned_abs(), index, offset))
                 }).min() else { continue; };
                 occupied.insert(index);
                 let nco = (offset * (1 << 28) / FS as i64) as u32 & 0x0fff_ffff;
@@ -104,7 +115,8 @@ impl Plan {
                 }
                 assignments.push(json!({"target_id":target.target_id,"lo_hz":target.lo_hz,
                     "hi_hz":target.hi_hz,"target_hz":hz,"position":index,"phase":phase,
-                    "nco":nco,"generation":target.generation,"focus_ms":target.focus_ms}));
+                    "nco":nco,"generation":target.generation,"focus_ms":target.focus_ms,
+                    "view_width_hz":2 * WATCH_HALF_HZ}));
             }
         }
         put(&mut table,24,assignments.len() as u32);
