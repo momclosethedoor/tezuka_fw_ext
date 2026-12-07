@@ -601,6 +601,10 @@ async fn submit(
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid id"})));
     }
+    if cmd["op"] == "video_gain" {
+        return tokio::task::spawn_blocking(move || set_video_gain(&shared, &cmd)).await
+            .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e.to_string()}))));
+    }
     if cmd["op"] == "loop_config" {
         if shared.loop_config.is_none() {
             return (StatusCode::CONFLICT, Json(json!({"error":"ARM loop config is unavailable"})));
@@ -1509,6 +1513,37 @@ fn mixer_transform(route: &Value, tx_hz: i64) -> (i64, i64) {
     (offset, side)
 }
 
+fn set_video_gain(shared: &Shared, cmd: &Value) -> (StatusCode, Json<Value>) {
+    let Ok(gain) = int(cmd, "gain_db", 0, 71) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"gain_db: 0..71"})));
+    };
+    let mut q = shared.inbox.lock().unwrap();
+    if q.capabilities["video_rx_gain"] != true || q.worker_error.is_some() ||
+        q.phase != "running" || q.actual["mode"] != "video" || q.actual["running"] != true ||
+        q.actual["boot"] != cmd["source_boot"] || q.actual["generation"] != cmd["source_generation"] ||
+        q.pending.is_some() || q.next.is_some() || shared.switch.load(Ordering::Acquire) {
+        return (StatusCode::CONFLICT, Json(json!({"error":"active video generation required"})));
+    }
+    let id = &cmd["id"];
+    if q.applied_id != *id {
+        match apply_gain(&json!({"agc":"manual","gain_db":gain})) {
+            Ok(actual) => {
+                q.actual["rx_gain_db"] = json!(actual);
+                q.actual["video"]["gain_db"] = json!(gain);
+                q.applied_id = id.clone();
+                q.error = Value::Null;
+                q.receipt_ns = clock_ns();
+            }
+            Err(error) => {
+                q.failed_id = id.clone();
+                q.error = json!(error.to_string());
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":error.to_string()})));
+            }
+        }
+    }
+    (StatusCode::ACCEPTED, Json(json!({"accepted_id":id})))
+}
+
 fn tune(state: &mut Value) -> Result<()> {
     let video = state["mode"] == "video";
     let settings = &state[if video { "video" } else { "analysis" }];
@@ -1525,7 +1560,12 @@ fn tune(state: &mut Value) -> Result<()> {
         a.min(b) >= 70_000_000 && a.max(b) <= 6_000_000_000,
         "selected RF interval not covered"
     );
-    state["rx_gain_db"] = json!(apply_gain(&state["analysis"])?);
+    let gain = if video && settings.get("gain_db").is_some() {
+        apply_gain(&json!({"agc":"manual","gain_db":int(settings,"gain_db",0,71)?}))?
+    } else {
+        apply_gain(&state["analysis"])?
+    };
+    state["rx_gain_db"] = json!(gain);
     let lo = set_attr("out_altvoltage0_RX_LO_frequency", intermediate)?.parse::<u64>()?;
     ensure!(intermediate.abs_diff(lo as i64) <= 10, "RX LO readback");
     state["rx_lo_hz"] = json!(lo);
@@ -3370,6 +3410,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "resident_field":c.resident_field.is_some(),"video_profiles":obn5,
         "video_spectrum":obn5 && regs.read(0xe4)==2,
         "video_manual_tx":demod_tx,
+        "video_rx_gain":true,
         "view_power_revision":if obn5 {regs.read(0xe4)} else {1},
         "spectrum_abi":if obn5 {"OBN5"} else if obn3 {"OBN3"} else {"OBN2"},
         "ring_layout":if c.bench_obn3_layout{"obn3-ram-displaced"}else if c.bench_split544{"split544"}else{"native"},"ps_tx_process_owner":guard_info[126]==1,"mixer":c.external_mixer.is_none(),"finite_field":c.field_preview.is_some()||c.resident_field.is_some(),"bench_roi":c.bench_roi.is_some(),
