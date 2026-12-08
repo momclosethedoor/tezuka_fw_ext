@@ -7,7 +7,7 @@ struct target_tracking {
     unsigned misses;
     bool learned,ntsc;
     uint16_t last_rotation;
-    double phase,tip,blank,error;
+    double phase,tip,blank;
     float profile[PROFILE_ROWS];
 };
 struct field_picture {
@@ -63,7 +63,11 @@ static void picture_target(struct field_picture *p,const struct watch_table *wat
             p->track=entry;
             struct visit_pal *s=entry->ntsc?&p->alternate:&p->sync;
             s->prior=entry->learned;
-            s->prior_tip=entry->tip; s->prior_blank=entry->blank;
+            if(s->prior) {
+                s->phase=entry->phase;
+                s->tip=s->prior_tip=entry->tip;
+                s->blank=s->prior_blank=entry->blank;
+            }
             return;
         }
         if(entry->epoch<slot->epoch) slot=entry;
@@ -134,30 +138,48 @@ static void line_profile(const struct field_picture *p,double edge,double period
     }
 }
 
-static int profile_shift(const float *old,const float *now,double *error)
+static int profile_shift(const float *old,const float *now,unsigned last)
 {
     double mean=0,avg=0,a=0,b=0,scores[PROFILE_ROWS];
     for(unsigned i=0;i<PROFILE_ROWS;i++) {mean+=old[i];avg+=now[i];}
     mean/=PROFILE_ROWS; avg/=PROFILE_ROWS;
-    for(unsigned i=0;i<PROFILE_ROWS;i++) {a+=pow(old[i]-mean,2);b+=pow(now[i]-avg,2);}
+    for(unsigned i=0;i<PROFILE_ROWS;i++) {
+        double x=old[i]-mean,y=now[i]-avg;
+        a+=x*x; b+=y*y;
+    }
     if(a<.16*PROFILE_ROWS || b<.04*PROFILE_ROWS) return -1;
+    double scale=1/sqrt(a*b);
     unsigned best=0;
     for(unsigned k=0;k<PROFILE_ROWS;k++) {
         double sum=0;
         for(unsigned i=0;i<PROFILE_ROWS;i++) sum+=(old[i]-mean)*(now[(i+k)%PROFILE_ROWS]-avg);
-        scores[k]=sum/sqrt(a*b);
+        scores[k]=sum*scale;
         if(scores[k]>scores[best]) best=k;
     }
     if(scores[best]<.80) return -1;
     for(unsigned d=3;d<PROFILE_ROWS-2;d++)
         if(scores[(best+d)%PROFILE_ROWS]>scores[best]-.08) return -1;
-    *error=1-scores[best];
+    /* A large roll must also fit both halves separately. A bright feature
+     * in one half can dominate the full-field correlation on a weak visit. */
+    unsigned delta=(best+PROFILE_ROWS-last)%PROFILE_ROWS;
+    if(delta>1 && delta<PROFILE_ROWS-1) {
+        for(unsigned start=0;start<PROFILE_ROWS;start+=PROFILE_ROWS/2) {
+            double sx=0,sy=0,xx=0,yy=0,xy=0;
+            const unsigned n=PROFILE_ROWS/2;
+            for(unsigned i=start;i<start+n;i++) {
+                double x=old[i],y=now[(i+best)%PROFILE_ROWS];
+                sx+=x; sy+=y; xx+=x*x; yy+=y*y; xy+=x*y;
+            }
+            double cov=xy-sx*sy/n, vx=xx-sx*sx/n, vy=yy-sy*sy/n;
+            if(vx<.16*n || vy<.04*n || cov<=0 || cov*cov<.80*.80*vx*vy) return -1;
+        }
+    }
     return (int)best;
 }
 
-static double picture_edge(const struct visit_pal *s)
+static double picture_edge(const struct visit_pal *s,unsigned offset)
 {
-    double phase=s->phase-s->offset,period=visit_line(s);
+    double phase=s->phase-offset,period=visit_line(s);
     return phase+round(((s->ntsc?16:19)*period-phase)/period)*period;
 }
 
@@ -179,26 +201,20 @@ static void picture_from_history(struct field_picture *p,const struct preview_hi
     struct target_tracking *t=p->track;
     if(!t || !t->learned) return;
     struct visit_pal *s=t->ntsc?&p->alternate:&p->sync;
+    if(s->anchored) return;
     unsigned size=picture_size(s),rows=t->ntsc?240:288;
     if(through-p->first < (uint64_t)p->profile_through+size) return;
     unsigned offset=p->profile_through;
     p->profile_through=(unsigned)(through-p->first);
     if(picture_copy(p,h,p->first+offset,size)!=PREVIEW_READY) return;
-    double period=visit_line(s),phase=t->phase;
-    double best=1,selected=0;
-    int rotation=-1;
-    for(unsigned k=0;k<4;k++) {
-        double candidate=fmod(phase+period*k/4,period),error=1;
-        double edge=candidate+round((t->ntsc?16:19)-candidate/period)*period;
-        float current[PROFILE_ROWS];
-        line_profile(p,edge,period,rows,current);
-        int shift=profile_shift(t->profile,current,&error);
-        if(shift>=0 && error<best) {best=error;rotation=shift;selected=candidate;}
-    }
+    /* Row luminance identifies vertical displacement. It cannot resolve
+     * quarter-line horizontal aliases. Use the independent H tracker. */
+    float current[PROFILE_ROWS];
+    line_profile(p,picture_edge(s,offset),visit_line(s),rows,current);
+    int rotation=profile_shift(t->profile,current,t->last_rotation*PROFILE_ROWS/rows);
     if(rotation<0) return;
-    s->phase=selected+offset; s->offset=offset;
+    s->offset=offset;
     s->tip=t->tip; s->blank=t->blank; s->depth=0; s->anchored=false;
-    t->error=best;
     p->rotation=(unsigned)rotation*rows/PROFILE_ROWS;
     p->matched=true; p->profile_only=true;
     p->selected_ntsc=t->ntsc; p->saved_size=size; p->saved=true;
@@ -264,31 +280,55 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
         start=origin+s->offset;
         length=p->saved_size;
         if(start>through || length>through-start) return PREVIEW_INVALID;
-        double edge=picture_edge(s),period=visit_line(s);
+        double period=visit_line(s);
         unsigned rows=s->ntsc?240:288;
+        int opening=0;
+        bool partial_v=!s->anchored && !p->profile_only &&
+            visit_broad_train((const int8_t *)p->bytes,(unsigned)length,s,&opening);
+        if(partial_v) {
+            double field=(s->ntsc?262.5:312.5)*period;
+            int offset=(int)s->offset+opening;
+            uint64_t oldest=h->consumed-h->retained;
+            int minimum=oldest>origin?(int)(oldest-origin):0;
+            if(offset<minimum) offset+=(int)lround(ceil((minimum-offset)/field)*field);
+            if(offset>=minimum && origin+(unsigned)offset+length<=through &&
+               picture_copy(p,h,origin+(unsigned)offset,length)==PREVIEW_READY) {
+                s->offset=(unsigned)offset; start=origin+s->offset; s->anchored=true;
+            } else {
+                /* The terminal receipt ended early. Align the longest
+                 * visible part of this real slice; its VBI stays in it. */
+                int shift=(int)lround(remainder(opening,field)/period);
+                p->rotation=(unsigned)(shift+(int)rows)%rows;
+            }
+        }
+        double edge=picture_edge(s,s->offset);
         float current[PROFILE_ROWS];
         if(p->track && !p->profile_only) {
             struct target_tracking *t=p->track;
-            line_profile(p,edge,period,rows,current);
-            if(!s->anchored && t->learned && t->ntsc==s->ntsc) {
-                int shift=profile_shift(t->profile,current,&t->error);
+            if(!partial_v || s->anchored) line_profile(p,edge,period,rows,current);
+            if(!s->anchored && !partial_v && t->learned && t->ntsc==s->ntsc) {
+                p->rotation=t->last_rotation;
+                int shift=profile_shift(t->profile,current,t->last_rotation*PROFILE_ROWS/rows);
                 if(shift>=0) {
                     p->rotation=(unsigned)shift*rows/PROFILE_ROWS;
-                    t->last_rotation=(uint16_t)p->rotation;
                     p->matched=true;
                 }
             }
-            if(s->anchored || !t->learned || t->ntsc!=s->ntsc) {
+            if(s->anchored || ((!t->learned || t->ntsc!=s->ntsc) && !partial_v)) {
                 memcpy(t->profile,current,sizeof current);
-                t->learned=true; t->ntsc=s->ntsc; t->error=0; t->last_rotation=0;
+                t->learned=true; t->ntsc=s->ntsc;
             }
             t->epoch=o->epoch; t->misses=0;
-            t->phase=s->phase; t->tip=s->tip; t->blank=s->blank;
+            if(t->learned && t->ntsc==s->ntsc) {
+                t->phase=remainder(s->phase,period); t->tip=s->tip; t->blank=s->blank;
+            }
         }
+        if(p->track && p->track->learned && p->track->ntsc==s->ntsc)
+            p->track->last_rotation=(uint16_t)p->rotation;
         snprintf(geometry,sizeof geometry,",\"arm_raster\":{\"offset\":0,\"bytes\":%zu,"
             "\"edge\":%.3f,\"period\":%.5f,\"tip\":%.2f,\"blank\":%.2f,\"depth\":%u,"
-            "\"v\":%d,\"method\":\"visit_shape\",\"std\":\"%s\",\"rotation\":%u,\"matched\":%s}",
-            length,edge,period,s->tip,s->blank,s->depth,s->anchored,s->ntsc?"ntsc":"pal",
+            "\"v\":%d,\"partial_v\":%s,\"method\":\"visit_shape\",\"std\":\"%s\",\"rotation\":%u,\"matched\":%s}",
+            length,edge,period,s->tip,s->blank,s->depth,s->anchored,partial_v?"true":"false",s->ntsc?"ntsc":"pal",
             p->rotation,p->matched?"true":"false");
     } else {
         if(native) {
@@ -311,14 +351,17 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
                 length,r.edge,r.period,r.tip,r.blank,r.lines,r.vertical);
             if(native && r.vertical)
                 *a=(struct raster_anchor){o->epoch,t.generation,t.hz,wat->revision,o->version,o->position,r.edge};
-            if(native && o->visit_offsets && r.edge>0 && r.edge+287*r.period+821<length) {
+            if(native && o->visit_offsets && r.edge>0 && r.edge+287*r.period+936<length) {
                 picture_begin(p,o,origin);
                 picture_target(p,wat);
                 if(p->track) {
-                    line_profile(p,r.edge,r.period,288,p->track->profile);
+                    if(r.vertical || !p->track->learned || p->track->ntsc) {
+                        line_profile(p,r.edge,r.period,288,p->track->profile);
+                        p->track->last_rotation=0;
+                    }
                     p->track->learned=true; p->track->ntsc=false;
                     p->track->tip=r.tip; p->track->blank=r.blank;
-                    p->track->phase=fmod(r.edge,r.period); p->track->error=0; p->track->last_rotation=0;
+                    p->track->phase=remainder((double)(start-origin)+r.edge,r.period);
                 }
             }
         } else if(!native) return PREVIEW_READY;

@@ -95,7 +95,13 @@ static void visit_vote(struct visit_pal *s, struct pal_projection *p, unsigned d
            (blank-tip)*sign>=(depth>=128 && repeated ? 2 : 4)) {
             double period=visit_line(s), measured=(best_bin-.5)*period/128.;
             double residual=remainder(measured-s->phase,period);
-            s->phase=s->depth && fabs(residual)<=phase_gate
+            /* A familiar amplitude is only one vote. A distant edge needs
+             * two consecutive, non-overlapping windows at this depth. */
+            if((s->depth || s->prior) && fabs(residual)>phase_gate && !repeated) {
+                p->previous=best_bin;
+                goto reset;
+            }
+            s->phase=(s->depth || s->prior) && fabs(residual)<=phase_gate
                 ? s->phase+fmax(-phase_slew,fmin(phase_slew,residual)) : measured;
             s->score=best/fmax(1,sqrt(noise2));
             s->from_marks=false;
@@ -157,6 +163,52 @@ static void visit_vertical(struct visit_pal *s, const struct preview_history *h,
     }
 }
 
+/* Look for the broad-pulse train between two equalizing trains in a
+ * complete, H-aligned slice. A few erased pulses are allowed. The score
+ * is measured in fractions of the observed sync-tip to blank excursion. */
+static bool visit_broad_train(const int8_t *raw,unsigned size,const struct visit_pal *s,
+                             int *opening)
+{
+    enum { MAX_HALVES=640, SKIRT=4 };
+    struct half_pulse { float broad; bool long_ok,short_ok; } samples[MAX_HALVES];
+    float scores[MAX_HALVES];
+    double period=visit_line(s),half=period/2;
+    double phase=fmod(s->phase-s->offset,period);
+    if(phase<0) phase+=period;
+    double scale=1/(16*(s->blank-s->tip));
+    unsigned n=0,train=s->ntsc?6:5;
+    for(;n<MAX_HALVES;n++) {
+        unsigned at=(unsigned)lround(phase+n*half);
+        if(at+475>=size) break;
+        int tip=0,mid=0,tail=0;
+        for(unsigned j=0;j<16;j++) {
+            tip+=raw[at+16+j]; mid+=raw[at+177+j]+raw[at+311+j]; tail+=raw[at+455+j];
+        }
+        double broad=(tail-.5*mid)*scale;
+        bool pulse=(tail-tip)*scale>.2;
+        samples[n]=(struct half_pulse){fmax(-1,fmin(1.5,broad)),pulse && broad>.4,pulse && broad<.4};
+    }
+    unsigned best=0;
+    float peak=.50f;
+    for(unsigned i=SKIRT;i+train+SKIRT<=n;i++) {
+        float inner=0,outer=0;
+        unsigned longs=0,shorts=0;
+        for(unsigned j=i;j<i+train;j++) {inner+=samples[j].broad;longs+=samples[j].long_ok;}
+        for(unsigned j=0;j<SKIRT;j++) {
+            const struct half_pulse a=samples[i-SKIRT+j],b=samples[i+train+j];
+            outer+=a.broad+b.broad; shorts+=a.short_ok+b.short_ok;
+        }
+        float score=longs>=train-2 && shorts>=SKIRT ? inner/train-fmaxf(0,outer/(2*SKIRT)) : -2;
+        scores[i]=score;
+        if(score>peak) {peak=score;best=i;}
+    }
+    if(!best) return false;
+    for(unsigned i=SKIRT;i+train+SKIRT<=n;i++)
+        if((i+2*train<best || best+2*train<i) && scores[i]>peak-.22f) return false;
+    *opening=(int)lround(phase+best*half-(s->ntsc?259.5:310)*period);
+    return true;
+}
+
 static void visit_pal_update(struct visit_pal *s,const struct preview_history *h,
                              uint64_t first,uint64_t through)
 {
@@ -195,7 +247,7 @@ static void visit_pal_update(struct visit_pal *s,const struct preview_history *h
                     s->tip=tip; s->blank=blank; s->from_marks=true;
                     s->score=4; s->depth=24; s->lock_row=(unsigned)(pos/period);
                 }
-            } else if(s->depth && pos>=s->sparse_mark+period) {
+            } else if((s->depth || s->prior) && pos>=s->sparse_mark+period) {
                 double residual=remainder(pos-s->phase,period);
                 if(fabs(residual)<=phase_gate) {
                     struct pal_window w={h->bytes,h->capacity,(size_t)(cursor%h->capacity)};
