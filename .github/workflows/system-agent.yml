@@ -94,13 +94,13 @@ jobs:
           mkdir agent-artifact
           cp tools/obs-agent/maia-httpd/target/armv7-unknown-linux-gnueabihf/release/maia-httpd agent-artifact/
           $OPENBLAS_CC -O2 -Wall tools/obs-guard/obs-field1.c -ldl -o agent-artifact/obs-field1
-          $OPENBLAS_CC -O2 -Wall -Wextra -Werror "${ffm_args[@]}" tools/obs-guard/obs-ffm1-iio.c -pthread -ldl -o agent-artifact/obs-ffm1-iio
+          $OPENBLAS_CC -O2 -Wall -Wextra -Werror -fPIC -pie "${ffm_args[@]}" tools/obs-guard/obs-ffm1-iio.c -pthread -ldl -lm -o agent-artifact/obs-ffm1-iio
           output/nano/host/bin/arm-linux-readelf -h -A agent-artifact/maia-httpd > agent-artifact/elf.txt
           if [[ ${#bench_args[@]} -ne 0 ]]; then
             cargo +1.94.0 check --locked --release --target armv7-unknown-linux-gnueabihf --manifest-path tools/obs-agent/maia-httpd/Cargo.toml --bin maia-httpd
           fi
           find tools/obs-agent/maia-httpd/src -type f -exec sha256sum '{}' + > agent-artifact/source-sha256.txt
-          sha256sum tools/obs-guard/obs-field1.c tools/obs-guard/obs-ffm1-iio.c tools/obs-guard/obs-field-{capture,egress,preview,pal-raster}.h tools/obs-guard/obs-fsb1-stream.h tools/obs-guard/obs-watch-{io,policy}.h >> agent-artifact/source-sha256.txt
+          sha256sum tools/obs-guard/obs-field1.c tools/obs-guard/obs-ffm1-iio.c tools/obs-guard/obs-field-{capture,egress,preview,pal-raster,visit-pal,picture}.h tools/obs-guard/obs-fsb1-stream.h tools/obs-guard/obs-watch-{io,policy}.h >> agent-artifact/source-sha256.txt
           cp board/tezuka/nano/overlay_goofy/usr/sbin/goofy_lease.sh agent-artifact/
           cp board/tezuka/nano/overlay_goofy/usr/lib/goofy/video-ready.sh agent-artifact/
           cd agent-artifact

@@ -21,3 +21,4 @@ config BR2_PACKAGE_BOARD_FPGA_PROJECT
 	  the .xsa filename: board/tezuka/<board>/bitstream/<project>.xsa.
 	  Most boards use the default "tezuka" project; boards built from a
 	  different maia-hdl project (e.g. "ka9q") should set this to match.
+	  For a standalone bitstream, specify the filename including .bit.

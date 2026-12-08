@@ -17,11 +17,9 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef OBS_SCAN_STREAM_BENCH
 #include <sys/resource.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
-#endif
 #include <stdatomic.h>
 #include "obs-field-preview.h"
 #include "obs-stream-002.h"
@@ -32,8 +30,8 @@ enum { FFM_ID=OBS_FFM1_ID_REG, SESSION=OBS_FFM1_SESSION, POP=OBS_FFM1_POP, LEVEL
        FIELD_CANCEL=1u<<1, FIELD_SOURCE_FAULT=1u<<4, FIELD_SOURCE_READY=1u<<5,
        FIELD_ACTIVE=(1u<<0)|(1u<<6)|(1u<<7),
        FFM_LEVEL_COUNT=0x1ffu, FFM_HEAD_AVAILABLE=1u<<16,
-       BLOCK=262144, FIELD_MAX=337924, IIO_BLOCKS=4,
-       HISTORY_BLOCKS=3, RETAIN=HISTORY_BLOCKS*BLOCK };
+       BLOCK=65536, FIELD_MAX=337924, IIO_BLOCKS=16,
+       HISTORY_BLOCKS=12, RETAIN=HISTORY_BLOCKS*BLOCK };
 _Static_assert(ATOMIC_INT_LOCK_FREE==2,"signal flag requires a lock-free atomic");
 static _Atomic sig_atomic_t stopping;
 static void stop_session(int sig) { (void)sig; stopping=1; }
@@ -128,7 +126,7 @@ _Static_assert(sizeof(struct iio_block)==32,"legacy IIO block ABI");
 #define IIO_DEQUEUE_BLOCK _IOWR('i',0xa4,struct iio_block)
 
 #ifdef OBS_SCAN_STREAM_BENCH
-enum { IIO_BENCH_BLOCKS=8, IIO_MAX_BLOCKS=IIO_BENCH_BLOCKS };
+enum { IIO_BENCH_BLOCKS=8, IIO_MAX_BLOCKS=IIO_BLOCKS };
 #else
 enum { IIO_MAX_BLOCKS=IIO_BLOCKS };
 #endif
@@ -145,14 +143,12 @@ struct iio_blocks {
 #endif
 };
 
-#ifdef OBS_SCAN_STREAM_BENCH
 static double thread_cpu(void)
 {
     struct timespec t;
     if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)) return -1;
     return t.tv_sec+t.tv_nsec*1e-9;
 }
-#endif
 
 static int block_ioctl(int fd, unsigned long request, struct iio_block *block)
 {
@@ -235,6 +231,8 @@ struct observation {
     uint64_t epoch;
     uint32_t version,position,outcome,started,first,end;
     bool focus_expired;
+    bool visit_offsets;
+    uint32_t origin, limit;
 };
 #include "obs-fsb1-stream.h"
 
@@ -350,17 +348,22 @@ static void quiesce_source(volatile uint32_t *reg, const char *reason, ssize_t i
 #endif
 }
 
-#ifdef OBS_SCAN_STREAM_BENCH
 #include "obs-field-capture.h"
-#endif
 
 static struct observation get_head(volatile uint32_t *reg)
 {
     uint32_t words[6];
     for(unsigned i=0;i<6;++i) words[i]=reg[HEAD/4+i];
     __sync_synchronize();
-    return (struct observation){words[0]|((uint64_t)words[1]<<32),words[2],
-        words[3]&65535,(words[3]>>16)&15,(words[3]>>20)&1,words[4],words[5],false};
+    struct observation o={.epoch=words[0]|((uint64_t)words[1]<<32),.version=words[2],
+        .position=words[3]&65535,.outcome=(words[3]>>16)&15,.started=(words[3]>>20)&1,
+        .first=words[4],.end=words[5]};
+    if(visit_offsets && o.started) {
+        o.visit_offsets=true;
+        o.origin=reg[RFV_HEAD_ORIGIN/4];
+        o.limit=reg[RFV_HEAD_LIMIT/4];
+    }
+    return o;
 }
 static int load_version(const char *directory,uint32_t version,struct watch_table *wat,uint8_t *data)
 {
@@ -382,8 +385,47 @@ struct focus_search {
     uint64_t generation, expired[OBS_FFM1_RECEIPTS];
     bool configured;
 };
+enum { TIMING_HINT, TIMING_STANDARD, TIMING_PICTURE, TIMING_EMPTY, TIMING_STAGES };
+struct acquisition_timing {
+    uint64_t epoch;
+    unsigned seen;
+    unsigned hist[TIMING_STAGES][91];
+};
+static void observe_acquisition(struct acquisition_timing *t,const struct field_picture *p,
+                                volatile uint32_t *reg,unsigned hard_ticks) {
+    unsigned signals=(p->sync.hint_depth || p->alternate.hint_depth ||
+                      p->sync.mark_run>=8 || p->alternate.mark_run>=8) ? 1u<<TIMING_HINT : 0;
+    if((p->sync.depth>0)!=(p->alternate.depth>0)) signals|=1u<<TIMING_STANDARD;
+    if(p->saved) signals|=1u<<TIMING_PICTURE;
+    if(picture_empty_probe(p)) signals|=1u<<TIMING_EMPTY;
+    if(p->visit.epoch!=t->epoch) {t->seen=0;t->epoch=p->visit.epoch;}
+    signals&=~t->seen;
+    if(!signals) return;
+    unsigned left=reg[0x2b0/4];
+    if(left>hard_ticks || reg[FIELD_EPOCH_LO/4]!=(uint32_t)t->epoch ||
+       reg[FIELD_EPOCH_HI/4]!=(uint32_t)(t->epoch>>32) || !(reg[STATUS/4]&FIELD_ACTIVE)) return;
+    unsigned ms=(hard_ticks-left)/62500;
+    if(ms>90) ms=90;
+    for(unsigned i=0;i<TIMING_STAGES;i++) if(signals&(1u<<i)) ++t->hist[i][ms];
+    t->seen|=signals;
+}
+static void print_acquisition(const struct acquisition_timing *t) {
+    const char *names[]={"hint","single_standard","picture","empty"};
+    for(unsigned i=0;i<TIMING_STAGES;i++) {
+        unsigned total=0,sum=0;
+        for(unsigned j=0;j<=90;j++) total+=t->hist[i][j];
+        unsigned median=0,p95=0;
+        for(unsigned j=0;j<=90 && total;j++) {
+            unsigned prev=sum; sum+=t->hist[i][j];
+            if(prev*2<total && sum*2>=total) median=j;
+            if(prev*100<total*95 && sum*100>=total*95) p95=j;
+        }
+        fprintf(stderr,"FIELD_TIMING stage=%s visits=%u median_ms=%u p95_ms=%u\n",names[i],total,median,p95);
+    }
+}
 static int search_window(struct focus_search *s, volatile uint32_t *reg, const char *directory,
-                         struct watch_table *wat, uint8_t *data, uint32_t hard_ticks) {
+                         struct watch_table *wat, uint8_t *data, uint32_t hard_ticks,
+                         const struct field_picture *picture) {
     if (!(reg[STATUS/4]&1) || reg[FSB_LIVE/4]!=0) return 20;
     uint32_t seq=reg[OBS_FFM1_STARTED/4], version=reg[MAP_VERSION/4], position=reg[MAP_POSITION/4];
     if (wat->version!=version && load_version(directory,version,wat,data)) {
@@ -400,12 +442,27 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
         s->budget_ticks=ms>=1 && ms<=90 ? (uint32_t)ms*62500 : 0;
         s->version=version;s->position=position;s->generation=t.generation;s->configured=true;
     }
-    if (!s->budget_ticks || s->budget_ticks>=hard_ticks) return 20;
     uint32_t left=reg[0x2b0/4];
-    if (left>hard_ticks || left<=62500) return 20;
+    if(left>hard_ticks || left<=62500) return 20;
     uint32_t elapsed=hard_ticks-left;
-    if (elapsed<s->budget_ticks) return (int)((s->budget_ticks-elapsed+62499)/62500);
     uint64_t epoch=((uint64_t)reg[FIELD_EPOCH_HI/4]<<32)|reg[FIELD_EPOCH_LO/4];
+    uint32_t budget=s->budget_ticks?s->budget_ticks:hard_ticks;
+    if(visit_offsets) {
+        bool same=picture->active && picture->visit.epoch==epoch && picture->visit.version==version &&
+                  picture->visit.position==position;
+        unsigned limit=same?picture_search_samples(picture):PAL_FIELD_BYTES;
+        bool blind=same && !(picture->track && (picture->track->learned ||
+                    (picture->track->misses && picture->track->misses%4==0))) &&
+                   !picture->sync.depth && !picture->alternate.depth &&
+                   !picture->sync.hint_depth && !picture->alternate.hint_depth &&
+                   picture->sync.mark_run<8 && picture->alternate.mark_run<8;
+        /* One DMA block accounts for quantisation at a visit boundary.
+         * The sample-domain decision normally ends the visit first. */
+        uint32_t watchdog=(uint32_t)ceil((limit+BLOCK)*(62500000./REAL8_BYTES_PER_S));
+        if(!blind || watchdog<budget) budget=watchdog;
+        if(budget>hard_ticks) budget=hard_ticks;
+    }
+    if(elapsed<budget) return (int)((budget-elapsed+62499)/62500);
     unsigned slot=(unsigned)(epoch%OBS_FFM1_RECEIPTS);
     if (s->expired[slot]!=epoch+1 && seq==reg[OBS_FFM1_STARTED/4] &&
         reg[MAP_VERSION/4]==version && reg[MAP_POSITION/4]==position &&
@@ -456,13 +513,13 @@ int main(int argc,char **argv)
     void *lib=NULL,*context=NULL,*buffer=NULL;
     struct iio_api io={0};
     struct iio_blocks blocks={.count=IIO_BLOCKS};
-#ifdef OBS_SCAN_STREAM_BENCH
     struct field_capture capture={.wake=-1};
+#ifdef OBS_SCAN_STREAM_BENCH
     const char *capture_mode=getenv("OBS_FSB1_CAPTURE_WORKER");
-    size_t storage_bytes=capture_mode ? FIELD_CAPTURE_BYTES : RETAIN;
 #else
-    size_t storage_bytes=RETAIN;
+    const char *capture_mode="priority";
 #endif
+    size_t storage_bytes=capture_mode ? FIELD_CAPTURE_BYTES : RETAIN;
     volatile uint32_t *reg=MAP_FAILED;
     struct watch_table wat={0};
     uint8_t *watch_bytes=malloc(WATCH_HEADER+WATCH_RECORD*WATCH_RESIDENT_MAX+1);
@@ -472,7 +529,7 @@ int main(int argc,char **argv)
     bool send_enabled=host && port;
     struct preview_history history;
     if(!watch_bytes || preview_init(&history,storage,storage_bytes) ||
-       (!!host!=!!port) || (send_enabled && field_connect(&egress,host,port,BLOCK))) goto done;
+       (!!host!=!!port) || (send_enabled && field_connect(&egress,host,port,FIELD_MAX))) goto done;
     problem="load libiio";
     lib=dlopen("libiio.so.0",RTLD_NOW);
     if(!lib || load_api(lib,&io)) goto done;
@@ -495,6 +552,7 @@ int main(int argc,char **argv)
     if(reg==MAP_FAILED || reg[FFM_ID/4]!=OBS_FFM1 || reg[0x280/4]!=OBS_FLD2 ||
        reg[FSB_ID/4]!=UINT32_C(0x31425346) || reg[SESSION/4] ||
        reg[STATUS/4]&FIELD_ACTIVE || reg[LEVEL/4]&FFM_LEVEL_COUNT) goto done;
+    visit_offsets=reg[RFV_ID/4]==UINT32_C(0x31564652);
 #ifdef OBS_SCAN_STREAM_BENCH
     if(getenv("OBS_FSB1_DMAC_TRACE")) {
         problem="map ADI DMAC read-only for bench diagnostics";
@@ -547,27 +605,25 @@ int main(int argc,char **argv)
         if(state&FIELD_SOURCE_READY) break;
     }
     uint32_t lost_start=reg[LOST/4];
-#ifdef OBS_SCAN_STREAM_BENCH
     if(capture_mode) {
         problem="start dedicated FIELD capture";
         if(capture_start(&capture,pollfd,reg,&blocks,&history,capture_mode)) goto done;
     }
-#endif
     write_reg(reg,SESSION,1);
-#ifdef OBS_SCAN_STREAM_BENCH
     if(capture.started) atomic_store_explicit(&capture.armed,true,memory_order_release);
-#endif
-    fprintf(stderr,"FFM1_READY block=%d history=%d dma_blocks=%u explicit_return=1\n",BLOCK,RETAIN,blocks.count);
+    fprintf(stderr,"FFM1_READY block=%d history=%d dma_blocks=%u explicit_return=1 visit_stream=%s\n",
+            BLOCK,RETAIN,blocks.count,visit_offsets?"RFV1":"FSB1");
     struct observation obs={0};
     struct field_live live={0};
-    struct field_wire wire={0};
+    struct field_picture picture={0};
     uint64_t first64=0,end64=0;
-    uint64_t last_terminal=0, early_data_sent=0;
+    uint64_t last_terminal=0, skipped=0, picture_bytes=0;
     double last_refill=0, refill_gap=0, max_refill_gap=0;
     enum preview_result terminal_status=PREVIEW_READY;
     double receipt_time=0;
     int pending=0,draining=0,failed=0;
     struct focus_search focus={0};
+    struct acquisition_timing timing={0};
     rc=0;
     problem=NULL;
     for(;;) {
@@ -579,7 +635,6 @@ int main(int argc,char **argv)
             deadline=monotonic()+1.25;
         }
         ssize_t got=-EAGAIN;
-#ifdef OBS_SCAN_STREAM_BENCH
         if(capture.started) {
             got=capture_take(&capture,&history,&live);
             if(got<=0 && !source_failure) {
@@ -587,7 +642,6 @@ int main(int argc,char **argv)
                 if(source_failure) rc=4;
             }
         } else
-#endif
         if(!source_failure) {
 #ifdef OBS_SCAN_STREAM_BENCH
             if(dmac.reg && (reg[STATUS/4]&FIELD_SOURCE_FAULT))
@@ -632,84 +686,65 @@ int main(int argc,char **argv)
                 first64=end64=0;
                 if(!obs.outcome || obs.outcome>7 || (obs.outcome!=1 && (obs.first||obs.end)))
                     terminal_status=PREVIEW_INVALID;
-                if(obs.outcome==1) {
-                    terminal_status=preview_bounds(&history,obs.first,obs.end,&first64,&end64);
-                    if(end64-first64>FIELD_MAX) terminal_status=PREVIEW_INVALID;
-                }
+                else terminal_status=terminal_bounds(&history,&obs,&first64,&end64);
                 write_reg(reg,POP,1);
                 pending=1;
             }
-            if(send_enabled && egress.fd>=0) {
-                int opened=wire.active && same_visit(&wire.visit,&obs) && obs.outcome!=1 ? 0 :
-                    stream_begin(&wire,&obs,first64,&wat,&egress);
-                if(opened>0 && !expired) break;
-                if(opened!=0) {
-                    field_abandon(&egress);
-                    terminal_status=PREVIEW_LOST;
-                } else {
-                    if(obs.outcome==1 && terminal_status==PREVIEW_READY) {
-                        enum preview_result sent=stream_data(&wire,end64,&history,&egress);
-                        if(sent==PREVIEW_WAIT && !expired && (!source_failure || end64<=history.consumed)) break;
-                        terminal_status=sent==PREVIEW_WAIT?PREVIEW_LOST:sent;
-                    }
-                    int closed=stream_end(&wire,&obs,&wat,terminal_status,&egress,
-                                          !source_failure && !draining ? &history : NULL);
-                    if(closed>0 && !expired) break;
-                    if(closed!=0) {
-                        field_abandon(&egress);
-                        terminal_status=PREVIEW_LOST;
-                    }
-                }
-            } else if(send_enabled) terminal_status=PREVIEW_LOST;
-            else if(obs.outcome==1 && terminal_status==PREVIEW_READY) {
-                if(first64<history.consumed-history.retained) terminal_status=PREVIEW_LOST;
-                else if(end64>history.consumed) {
-                    if(!expired && !source_failure) break;
-                    terminal_status=PREVIEW_LOST;
-                }
+            size_t extent=0;
+            if(terminal_status==PREVIEW_READY && send_enabled) {
+                if(source_failure || egress.fd<0) terminal_status=PREVIEW_LOST;
+                else terminal_status=picture_publish(&picture,&obs,&wat,&history,first64,end64,&egress,&extent);
+            } else if(terminal_status==PREVIEW_READY && obs.outcome==1) {
+                extent=(uint32_t)(obs.end-obs.first);
+                if(end64-extent<history.consumed-history.retained) terminal_status=PREVIEW_LOST;
+                else if(end64>history.consumed) terminal_status=PREVIEW_WAIT;
             }
-            size_t extent=terminal_status==PREVIEW_READY && obs.outcome==1?(size_t)(end64-first64):0;
+            if(terminal_status==PREVIEW_WAIT) {
+                if(!expired && !source_failure) { terminal_status=PREVIEW_READY; break; }
+                terminal_status=PREVIEW_LOST;
+            }
+            if(send_enabled && !extent) ++skipped;
+            picture_bytes+=extent;
+            if(picture_matches(&picture,&obs)) {
+                if(terminal_status==PREVIEW_READY) picture_result(&picture,extent);
+                picture.active=false;
+            }
             if(report(&obs,&wat,terminal_status,extent,send_enabled,receipt_time) ||
                terminal_status!=PREVIEW_READY) failed=1;
             last_terminal=obs.epoch;
             pending=0;
         }
-        if(!pending && !source_failure && live.phase && live.identity.epoch>last_terminal && egress.fd>=0 &&
-                (!wire.active || same_visit(&wire.visit,&live.identity))) {
-            uint64_t first,through=live.iio_through;
-            bool valid=preview_position(&history,live.identity.first,&first)==0;
-            if(valid && live.phase==2) {
-                uint64_t end;
-                valid=preview_bounds(&history,live.identity.first,live.identity.end,&first,&end)==PREVIEW_READY;
-                if(valid && end<through) through=end;
-            }
-            if(valid && first>=history.consumed-history.retained &&
-                (wat.version==live.identity.version || !load_version(argv[1],live.identity.version,&wat,watch_bytes))) {
-                int opened=stream_begin(&wire,&live.identity,first,&wat,&egress);
-                if(opened<0 || (!opened && first<=through &&
-                    stream_data(&wire,through,&history,&egress)>PREVIEW_WAIT)) {
-                    field_abandon(&egress);
-                    failed=1;
+        if(got>0 && !pending && !source_failure && live.phase && live.identity.epoch>last_terminal &&
+           egress.fd>=0 && !draining) {
+            uint64_t first;
+            if(!preview_position(&history,stream_origin(&live.identity),&first) && first<=live.iio_through) {
+                picture_begin(&picture,&live.identity,first);
+                picture_target(&picture,&wat);
+                if(live.identity.visit_offsets)
+                    picture_inspect(&picture,&history,live.iio_through);
+                else if(live.iio_through-first<=UINT32_MAX)
+                    picture.sync.inspected=(uint32_t)(live.iio_through-first);
+                if(live.identity.visit_offsets) observe_acquisition(&timing,&picture,reg,(unsigned)ms*62500);
+                if(live.phase==RFV_SEARCH && (picture.saved || picture_empty_probe(&picture)) && !picture.sync.rejected &&
+                   !picture.sync.release_requested) {
+                    struct field_live now=stable_live(reg,history.consumed);
+                    if(now.phase==RFV_SEARCH && picture_matches(&picture,&now.identity) &&
+                       reg[0x2b0/4]>62500 && !(reg[LEVEL/4]&FFM_HEAD_AVAILABLE)) {
+                        write_reg(reg,COMMAND,FIELD_CANCEL);
+                        picture.sync.release_requested=true;
+                    }
                 }
             }
         }
-        uint64_t data_complete=egress.complete[FIELD_DATA];
-        uint64_t head_tag=egress.count?egress.packets[egress.head].tag:0;
         field_pump(&egress);
-        if(data_complete!=egress.complete[FIELD_DATA] && wire.active && head_tag==wire.tag) {
-            struct field_live at_send=stable_live(reg,history.consumed);
-            if(at_send.phase==1 && same_visit(&at_send.identity,&wire.visit)) ++early_data_sent;
-        }
         if(expired || (draining && !pending && !egress.count && !(reg[STATUS/4]&FIELD_ACTIVE) &&
            !(reg[LEVEL/4]&FFM_LEVEL_COUNT))) break;
         int search_ms=20;
         if(!draining && !source_failure && !pending)
-            search_ms=search_window(&focus,reg,argv[1],&wat,watch_bytes,(uint32_t)ms*62500);
+            search_ms=search_window(&focus,reg,argv[1],&wat,watch_bytes,(uint32_t)ms*62500,&picture);
         if(got>0) continue;
         int wake_fd=pollfd;
-#ifdef OBS_SCAN_STREAM_BENCH
         if(capture.started) wake_fd=capture.wake;
-#endif
         struct pollfd p[2]={{.fd=source_failure?-1:wake_fd,.events=POLLIN},
                             {.fd=egress.count?egress.fd:-1,.events=POLLOUT}};
         /* The accepted FIELD timeout bounds receipt observation if the IIO
@@ -725,7 +760,6 @@ int main(int argc,char **argv)
             source_failure="IIO poll reported a source fault";
         }
         if(source_failure && p[0].fd>=0) {
-#ifdef OBS_SCAN_STREAM_BENCH
             if(capture.started) {
                 capture_stop(&capture);
                 if(atomic_load_explicit(&capture.failure,memory_order_acquire)) {
@@ -733,12 +767,10 @@ int main(int argc,char **argv)
                     continue;
                 }
             }
-#endif
             quiesce_source(reg,source_failure,iio_result,history.consumed,refill_gap,&blocks);
             rc=4;
         }
     }
-#ifdef OBS_SCAN_STREAM_BENCH
     if(capture.started) {
         capture_stop(&capture);
         if(atomic_load_explicit(&capture.failure,memory_order_acquire)) rc=4;
@@ -746,7 +778,6 @@ int main(int argc,char **argv)
         fprintf(stderr,"FSB1_CAPTURE blocks=%u peak_pending=%u rejects=%u nice=%d cpu_s=%.9f\n",
             capture.produced,capture.peak,capture.rejected,capture.nice,capture.cpu);
     }
-#endif
     field_abandon(&egress);
     if(reg[LOST/4]!=lost_start || pending || failed || egress.abandoned || reg[LEVEL/4]&FFM_LEVEL_COUNT) rc=4;
     fprintf(stderr,"FFM1_STOP bytes=%llu receipt_lost=%u error=%d\n",
@@ -759,19 +790,17 @@ int main(int argc,char **argv)
         (unsigned long long)egress.abandoned,(unsigned long long)egress.partial,
         (unsigned long long)egress.blocked,egress.peak,egress.peak_bytes,egress.socket_peak,
         egress.max_queue_s,egress.max_send_s,egress.max_ready_s);
-    fprintf(stderr,"FSB1_EGRESS begin=%llu data=%llu end=%llu data_before_boundary=%llu max_refill_gap_s=%.9f causes=%02x\n",
-        (unsigned long long)egress.complete[FIELD_BEGIN],(unsigned long long)egress.complete[FIELD_DATA],
-        (unsigned long long)egress.complete[FIELD_END],(unsigned long long)early_data_sent,max_refill_gap,
-        reg[FSB_CAUSES/4]);
+    print_acquisition(&timing);
+    fprintf(stderr,"FIELD_PICTURES sent=%llu skipped=%llu payload_bytes=%llu max_refill_gap_s=%.9f causes=%02x\n",
+            (unsigned long long)egress.sent,(unsigned long long)skipped,
+            (unsigned long long)picture_bytes,max_refill_gap,reg[FSB_CAUSES/4]);
 #ifdef OBS_SCAN_STREAM_BENCH
     fprintf(stderr,"FSB1_IIO dequeued=%llu returned=%llu max_checkout_s=%.9f\n",
         (unsigned long long)blocks.dequeued,(unsigned long long)blocks.returned,blocks.max_checkout);
     if(dmac.reg && !source_failure) dmac_dump(&dmac,NULL);
 #endif
 done:
-#ifdef OBS_SCAN_STREAM_BENCH
     capture_stop(&capture);
-#endif
     if(rc && !source_failure) report_error(reg,problem?problem:"receipt, history or drain fault",iio_result);
     if(stream_owned) {write_reg(reg,SESSION,0);write_reg(reg,COMMAND,FIELD_CANCEL);write_reg(reg,RUN,0);}
     for(unsigned i=0;i<blocks.count;++i) if(blocks.maps[i]) munmap(blocks.maps[i],BLOCK);

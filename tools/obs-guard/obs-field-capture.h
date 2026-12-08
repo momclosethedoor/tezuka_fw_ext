@@ -1,7 +1,7 @@
 #ifndef OBS_FIELD_CAPTURE_H
 #define OBS_FIELD_CAPTURE_H
 
-enum { FIELD_CAPTURE_AHEAD=4, FIELD_CAPTURE_BYTES=RETAIN+FIELD_CAPTURE_AHEAD*BLOCK,
+enum { FIELD_CAPTURE_AHEAD=16, FIELD_CAPTURE_BYTES=RETAIN+FIELD_CAPTURE_AHEAD*BLOCK,
        FIELD_CAPTURE_WAIT_MS=20, FIELD_CAPTURE_NICE=-10 };
 
 struct capture_extent {
@@ -64,7 +64,9 @@ static void *capture_loop(void *argument)
             if(gap>c->max_gap) c->max_gap=gap;
         }
         last_return=now;
+#ifdef OBS_SCAN_STREAM_BENCH
         if(dmac.reg) dmac_remember(&dmac,c->reg,c->blocks);
+#endif
         if(c->reg[STATUS/4]&FIELD_SOURCE_FAULT) {
             failure="real8 hardware reported a source fault";
             break;
@@ -123,7 +125,7 @@ static ssize_t capture_take(struct field_capture *c, struct preview_history *his
     if(history->retained>RETAIN) history->retained=RETAIN;
     *live=extent.live;
     /* The writer can now advance by one more block. The consumer's last
-     * RETAIN bytes still fit behind the four unpublished-to-consumer blocks. */
+     * RETAIN bytes still fit behind the reserved unpublished blocks. */
     atomic_store_explicit(&c->tail,tail+1,memory_order_release);
     return (ssize_t)bytes;
 }
