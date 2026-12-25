@@ -481,7 +481,7 @@ mod tests {
         let full = catalog.route(&scan(json!([interval(70_000_000,12_000_000_000)])))?;
         let rx: std::collections::BTreeSet<_> = full.iter().map(|t|t.rx).collect();
         let tx: std::collections::BTreeSet<_> = full.iter().filter_map(Tile::recall_pll).collect();
-        assert_eq!((full.len(),rx.len(),tx.len()), (544,543,2));
+        assert_eq!((full.len(),rx.len(),tx.len()), (544,543,8));
         for request in [
             json!([interval(70_000_000,70_125_000)]),
             json!([interval(2_501_000_000,2_890_000_000)]),

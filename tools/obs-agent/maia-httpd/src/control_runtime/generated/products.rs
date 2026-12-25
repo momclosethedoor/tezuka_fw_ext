@@ -260,10 +260,13 @@ mod tests {
             "antenna_bands":{"0":[[70_000_000,6_000_000_000u64]],"1":[[5_000_000_000u64,12_000_000_000u64]]},
             "mixer":{"pll_range_hz":[2_250_000_000u64,4_500_000_000u64]}}});
         let mut tiles=optimized_catalog()?.route(&state)?;
+        let calibrated:Vec<_>=tiles.iter().map(|t|(t.rx,t.recall_pll())).collect();
         let original=tiles.iter().map(spans).collect::<Vec<_>>();
         for name in ["baseline","planned"] {
             let start=std::time::Instant::now();
             if name=="planned" {optimize(&mut tiles,&state)?;}
+            assert_eq!(calibrated,tiles.iter().map(|t|(t.rx,t.recall_pll())).collect::<Vec<_>>(),
+                "regenerate the factory map and calibration together when the optimizer changes");
             let planning=start.elapsed();
             let rx:BTreeMap<_,_>=tiles.iter().map(|t|(t.rx,(t.rx,[0;16]))).collect();
             let tx:BTreeMap<_,_>=tiles.iter().filter_map(Tile::recall_pll)
