@@ -2,6 +2,7 @@ use super::*;
 use mixer_math::{OFFSET, Tuning, choose};
 mod grid_bench;
 mod ram_spur;
+pub(super) mod products;
 mod tx_schedule;
 pub(super) use ram_spur::{Catalog as OptimizedCatalog, LoBank, catalog as optimized_catalog,
     factory_mixer_if,mixer_if,validate_mixer_if};
@@ -679,6 +680,7 @@ pub(super) fn encode(
             row["bench_segment_hz"] = json!(bounds);
         }
         let row = positions.last_mut().unwrap();
+        if optimized && mixer { row["tx_profile_hz"] = json!(v.recall_pll()); }
         row["marker_path"] = json!(v.marker_path);
         row["tx_gate_requested"] = if managed {json!(mixer)} else {Value::Null};
         if let Some(limits) = v.recipe_if_range {
@@ -726,6 +728,7 @@ pub(super) fn encode(
     }
     if optimized {
         desc["planner_source"] = json!("optimized_catalog");
+        products::annotate(&mut desc,mult)?;
     }
     Ok((bytes, desc))
 }

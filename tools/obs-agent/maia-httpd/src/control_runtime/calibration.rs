@@ -450,7 +450,15 @@ impl Cache {
 
     fn tiles(&self, pending: &Value) -> Result<Vec<generated::Tile>> {
         if let Some(optimized) = &self.optimized {
-            return optimized.compile(pending,self.selected_lo,&self.rx);
+            let mut visits = optimized.compile(pending,self.selected_lo,&self.rx)?;
+            // NEXT shares a physical TX bank with the current page. Leave
+            // paired pages and explicitly selected LO windows pinned.
+            if self.selected_lo.is_none() && pending["scan"]["next_ranges"].is_null()
+                && pending["pl_timing_only"] != true && std::env::var("GOOFY_SPUR_V2").as_deref()!=Ok("0")
+            {
+                generated::products::optimize(&mut visits,pending)?;
+            }
+            return Ok(visits);
         }
         if let Some(tiles) = generated::spur_tiles(pending)? {
             return Ok(tiles);
@@ -566,7 +574,9 @@ impl Cache {
             state["scan"]["ranges"] = ranges.clone();
             state["scan"].as_object_mut().unwrap().remove("next_ranges");
             state["map_version"] = json!(int(pending,"map_version",1,0x7fff_fffd)?+1);
-            let mut following = self.tiles(&state)?;
+            let mut following = if let Some(catalog) = &self.optimized {
+                catalog.compile(&state,self.selected_lo,&self.rx)?
+            } else {self.tiles(&state)?};
             generated::next_route(tiles.last().ok_or_else(||anyhow!("empty active map"))?,
                 following.first_mut().ok_or_else(||anyhow!("empty NEXT map"))?);
             Some((state, following))

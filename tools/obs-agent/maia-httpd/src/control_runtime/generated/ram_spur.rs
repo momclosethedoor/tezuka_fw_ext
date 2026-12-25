@@ -204,7 +204,7 @@ impl Catalog {
             ensure!(match path { "auto" => true, "direct" => hi <= threshold,
                 "mixer" => lo >= threshold, _ => false },
                 "optimized scan cannot use path {path} for [{lo},{hi}) Hz");
-            let mut pieces = vec![([lo,hi], None)];
+            let mut pieces = vec![([lo,hi], alternative["check_pll_hz"].as_i64())];
             if let Some(bank) = selected.filter(|_| alternative.is_null())
                 && let Some([a,b]) = grid_bench::intersection([lo,hi],[bank.lo_hz,bank.hi_hz])
             {

@@ -504,6 +504,9 @@ fn validate(v: &Value) -> Result<()> {
                 "factory restore takes no settings");
         }
         Some("alternative") => {
+            if v.get("check_pll_hz").is_some() {
+                int(v,"check_pll_hz",70_000_000,6_000_000_000)?;
+            }
             int(v, "source_generation", 1, u64::MAX)?;
             int(v, "source_position", 0, 65534)?;
             let [rf_min, rf_max] = generated::scan_rf_bounds()?;
@@ -2208,6 +2211,12 @@ fn worker(
                     pending["alternative"] = json!({"request_id":id,"source_generation":before["generation"],
                         "source_position":position,"rf_hz":[cmd["lo_hz"],cmd["hi_hz"]],
                         "excluded_tx_pll_hz":p["tx_pll_hz"],"excluded_rx_lo_hz":p["rx_lo_hz"]});
+                    if let Some(pll) = cmd["check_pll_hz"].as_i64() {
+                        let rows = before["spectrum"]["positions"].as_array().context("missing scan")?;
+                        ensure!(p["mixer"]==true && rows.iter().any(|r|r["tx_profile_hz"]==pll)
+                            && p["tx_profile_hz"]!=pll, "probe requires a different active TX profile");
+                        pending["alternative"]["check_pll_hz"]=json!(pll);
+                    }
                     pending["scan"]["ranges"] = json!([{"lo_hz":cmd["lo_hz"],"hi_hz":cmd["hi_hz"],"enabled":true,
                         "path":if p["mixer"]==true {"mixer"}else{"direct"}}]);
                     let antenna = p["antenna"].as_u64().unwrap();
