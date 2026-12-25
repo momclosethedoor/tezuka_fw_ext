@@ -760,6 +760,13 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
     if h.peak()!=c.peak{return Err("PL spectrum detector differs from requested AVG/PEAK".into())}
     execution.set(Some(e));
     (q.started)(h,e);
+    // The receipt installs the embedded ROI. Select it before filtering
+    // subsequent visits, without waiting for the progress watchdog poll.
+    if let Some(config)=roi_control && config.production
+       && let Some(stream)=zoom.borrow_mut().as_mut() {
+        stream.update((config.request)())?;
+        stream.pump();
+    }
    }
   }
   if let Some(next)=control.and_then(|q|q.next.as_ref()) && !next_announced.get()
