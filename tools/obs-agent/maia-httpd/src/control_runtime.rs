@@ -200,6 +200,10 @@ impl Mixer {
 
 #[derive(Default)]
 struct Inbox {
+    // Positions are immutable. Their token is independent of the run/epoch:
+    // every other descriptor field is always published from the new receipt.
+    position_ref: Option<String>,
+    retired_positions: Value,
     placement: Option<resident_field::Placement>,
     phase: &'static str,
     next: Option<Value>,
@@ -545,15 +549,34 @@ fn validate(v: &Value) -> Result<()> {
 #[derive(Deserialize)]
 struct StatusQuery { map_ref: Option<String> }
 
-fn status_actual(actual: &Value, session: &str, known: Option<&str>) -> (Value, Option<String>) {
-    let spectrum = &actual["spectrum"];
-    let map_ref = if spectrum["positions"].is_array() {
-        match (spectrum["generation"].as_u64(), spectrum["version"].as_u64(), spectrum["map_epoch"].as_u64()) {
-            (Some(generation), Some(version), Some(epoch)) =>
-                Some(format!("{session}/{generation}/{version}/{epoch}")),
-            _ => None,
+impl Inbox {
+    fn retire_spectrum(&mut self) {
+        let mut old=self.actual["spectrum"].take();
+        if old["positions"].is_array() {
+            self.retired_positions=old["positions"].take();
         }
-    } else { None };
+    }
+
+    fn publish_actual(&mut self, state: &Value, session: &str) {
+        self.retire_spectrum();
+        let spectrum=&state["spectrum"];
+        if self.position_ref.is_none() || !spectrum["positions"].is_array()
+            || self.retired_positions!=spectrum["positions"] {
+            self.position_ref=match (spectrum["generation"].as_u64(), spectrum["version"].as_u64(), spectrum["map_epoch"].as_u64()) {
+                (Some(generation), Some(version), Some(epoch)) if spectrum["positions"].is_array() =>
+                    Some(format!("{session}/{generation}/{version}/{epoch}")),
+                _ => None,
+            };
+        }
+        self.retired_positions=Value::Null;
+        self.actual=state.clone();
+    }
+}
+
+fn status_actual(q: &Inbox, known: Option<&str>) -> (Value, Option<String>) {
+    let actual=&q.actual;
+    let spectrum=&actual["spectrum"];
+    let map_ref=q.position_ref.clone().filter(|_|spectrum["positions"].is_array());
     if map_ref.is_none() || map_ref.as_deref() != known {
         return (actual.clone(), map_ref);
     }
@@ -574,7 +597,7 @@ fn status_actual(actual: &Value, session: &str, known: Option<&str>) -> (Value, 
 async fn status(State(shared): State<Arc<Shared>>, Query(query): Query<StatusQuery>) -> Json<Value> {
     let loop_config = shared.loop_config.as_ref().map(|config| config.lock().unwrap().status());
     let q = shared.inbox.lock().unwrap();
-    let (actual, map_ref) = status_actual(&q.actual, &shared.clock_session, query.map_ref.as_deref());
+    let (actual, map_ref) = status_actual(&q, query.map_ref.as_deref());
     let reader = crate::system_reader::status();
     Json(
         json!({"abi":1,"kind":"guarded-control","origin":"hardware","actual":actual,"map_ref":map_ref,
@@ -933,7 +956,7 @@ fn receipt(shared: &Shared, state: &Value, id: &Value, error: Option<String>) {
     let mut q = shared.inbox.lock().unwrap();
     q.pending = None;
     let was_roi_only = q.actual["mode"] == "scan" && q.actual["scan"].get("roi").is_some();
-    q.actual = state.clone();
+    q.publish_actual(state,&shared.clock_session);
     let next_roi = if error.is_none() && state["mode"] == "scan" && state["running"] == true {
         state["scan"].get("roi").and_then(|command| roi_request(command, q.roi_generation + 1).ok().flatten())
     } else { None };
@@ -2047,7 +2070,7 @@ fn worker(
             q.phase = "calculating";
             q.progress = Value::Null;
             q.actual["running"] = json!(false);
-            q.actual["spectrum"] = Value::Null;
+            q.retire_spectrum();
         }
         let op = cmd["op"].as_str().unwrap();
         let mut pending = state.clone();
@@ -2975,7 +2998,7 @@ fn worker(
                 let mut q = shared.inbox.lock().unwrap();
                 q.phase = if stalled {"recovering"} else {"returning"};
                 q.actual["running"] = json!(false);
-                q.actual["spectrum"] = Value::Null;
+                q.retire_spectrum();
                 q.progress = Value::Null;
             }
             let handback = (|| {
@@ -3551,6 +3574,26 @@ unsafe impl Send for Registers {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_only_equal_positions_across_scan_commands() {
+        let mut q=Inbox::default();
+        let mut state=json!({"spectrum":{"positions":[{"rf_center_hz":123}],"generation":1,"version":2,"map_epoch":3}});
+        q.publish_actual(&state,"session");
+        let token=q.position_ref.clone().unwrap();
+        q.retire_spectrum();
+        assert!(status_actual(&q,Some(&token)).1.is_none());
+        state["spectrum"]["generation"]=json!(4);
+        q.publish_actual(&state,"session");
+        let (lean,id)=status_actual(&q,Some(&token));
+        assert_eq!(id.as_deref(),Some(token.as_str()));
+        assert_eq!(lean["spectrum"]["generation"],4);
+        assert!(lean["spectrum"].get("positions").is_none());
+        state["spectrum"]["positions"][0]["rf_center_hz"]=json!(456);
+        state["spectrum"]["generation"]=json!(5);
+        q.publish_actual(&state,"session");
+        assert_eq!(status_actual(&q,Some(&token)).0,state);
+    }
 
     #[test]
     fn default_calibration_is_an_explicit_command_without_scan_settings() {
