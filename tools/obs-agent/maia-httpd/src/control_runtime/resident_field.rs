@@ -28,7 +28,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
     target_id: u32,
@@ -67,9 +67,42 @@ fn viewing_margin(row: &Value, hz: u64) -> Option<(u64, u64)> {
     }).max()
 }
 
+pub(super) struct Placement {
+    positions: Value,
+    targets: Vec<Target>,
+    choices: Vec<(usize,&'static str,usize,i64)>,
+}
+
+impl Placement {
+    pub(super) fn prepare(positions: Value, targets: Vec<Target>) -> Self {
+        let choices=Self::choose(positions.as_array().map(Vec::as_slice).unwrap_or_default(),&targets);
+        Self {positions,targets,choices}
+    }
+
+    fn choose(positions: &[Value], targets: &[Target]) -> Vec<(usize,&'static str,usize,i64)> {
+        let mut choices=Vec::with_capacity(targets.len()*2);
+        let mut occupied = BTreeSet::new();
+        for (i,target) in targets.iter().enumerate() {
+            let hz = target.lo_hz + (target.hi_hz - target.lo_hz)/2;
+            for phase in ["A", "B"] {
+                let Some((_, _, _, index, offset)) = positions.iter().enumerate().filter_map(|(index, row)| {
+                    if row["rx_available"]!=true || row["transition_only"]==true || row["sweep_phase"]!=phase
+                        || occupied.contains(&index) { return None; }
+                    let (covered, clearance) = viewing_margin(row, hz)?;
+                    let offset = row["side_sign"].as_i64()? * (hz as i64-row["rf_center_hz"].as_i64()?);
+                    Some((Reverse(covered), Reverse(clearance), offset.unsigned_abs(), index, offset))
+                }).min() else { continue; };
+                occupied.insert(index);
+                choices.push((i,phase,index,offset));
+            }
+        }
+        choices
+    }
+}
+
 impl Plan {
     pub(super) fn compile(rows: &mut [u8], desc: &Value, targets: &[Target], revision: u64,
-        joint_rows: bool) -> Result<Self> {
+        joint_rows: bool, staged: Option<Placement>) -> Result<Self> {
         let positions = desc["positions"].as_array().ok_or_else(|| anyhow!("FIELD positions missing"))?;
         ensure!(rows.len() == 32 * positions.len() && (1..=65535).contains(&positions.len()), "FIELD map length");
         let version = desc["version"].as_u64().ok_or_else(|| anyhow!("FIELD map version"))?;
@@ -82,18 +115,12 @@ impl Plan {
         put_hz(&mut table, 16, revision);
         for index in 0..positions.len() { put(&mut table, 32+index*32+4, index as u32); }
         let mut assignments = Vec::with_capacity(targets.len()*2);
-        let mut occupied = BTreeSet::new();
-        for target in targets {
+        let prepared=staged.filter(|p|p.positions==desc["positions"] && p.targets.as_slice()==targets);
+        let reused=prepared.is_some();
+        let choices=prepared.map(|p|p.choices).unwrap_or_else(||Placement::choose(positions,targets));
+        for (i,phase,index,offset) in choices {
+            let target=&targets[i];
             let hz = target.lo_hz + (target.hi_hz - target.lo_hz)/2;
-            for phase in ["A", "B"] {
-                let Some((_, _, _, index, offset)) = positions.iter().enumerate().filter_map(|(index, row)| {
-                    if row["rx_available"]!=true || row["transition_only"]==true || row["sweep_phase"]!=phase
-                        || occupied.contains(&index) { return None; }
-                    let (covered, clearance) = viewing_margin(row, hz)?;
-                    let offset = row["side_sign"].as_i64()? * (hz as i64-row["rf_center_hz"].as_i64()?);
-                    Some((Reverse(covered), Reverse(clearance), offset.unsigned_abs(), index, offset))
-                }).min() else { continue; };
-                occupied.insert(index);
                 let nco = (offset * (1 << 28) / FS as i64) as u32 & 0x0fff_ffff;
                 let at=32+index*32;
                 put(&mut table,at,1);
@@ -117,10 +144,9 @@ impl Plan {
                     "hi_hz":target.hi_hz,"target_hz":hz,"position":index,"phase":phase,
                     "nco":nco,"generation":target.generation,"focus_ms":target.focus_ms,
                     "view_width_hz":2 * WATCH_HALF_HZ}));
-            }
         }
         put(&mut table,24,assignments.len() as u32);
-        Ok(Self{bytes:table,summary:json!({"version":version,"revision":revision,
+        Ok(Self{bytes:table,summary:json!({"version":version,"revision":revision,"prepared_during_scan":reused,
             "positions":positions.len(),"assignments":assignments})})
     }
 

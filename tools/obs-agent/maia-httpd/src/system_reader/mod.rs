@@ -561,6 +561,7 @@ pub(crate) struct RunControl<'a>{
  pub generation:u64,
  pub version:u32,
  pub stop:&'a AtomicBool,
+ pub finish_pass:&'a AtomicBool,
  pub started:&'a dyn Fn(Header,Execution),
  pub trace:&'a dyn Fn(&'static str),
  pub route:&'a dyn Fn(u32,u64,u32,u32,u32)->R<Option<u32>>,
@@ -739,6 +740,7 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
    filter_anchor.set(Some(next));
    zoom.borrow().as_ref().is_none_or(|stream|stream.keeps_record(h,initial_anchor,next))
   };
+ let mut waiting_boundary=None;
  let mut sink=|h:Header,overview:&[u8],_owned_full:&[u8]|->R<()>{
    let filtered=filter_anchor.take();
    let header_only=filtered.is_some() && _owned_full.is_empty();
@@ -798,6 +800,12 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
      if net.pending==net.max_records as u64&&!c.send_after_release{net.flush(sock);}
     }
    }}
+  if let Some(q)=control && q.finish_pass.load(Ordering::Acquire) && !q.stop.load(Ordering::Relaxed)
+     && let Some(e)=execution.get() && let Some(delta)=h.epoch.checked_sub(e.anchor)
+     && q.sweep.is_some_and(|s|s.ends_phase(delta)) {
+    (q.trace)("switch_phase_end");
+    q.stop.store(true,Ordering::Release);
+  }
   if c.trace_limit!=0{if records.len()<c.trace_limit{records.push([h.ordinal,h.first_seq,h.epoch,h.first_tick,h.k as u64,h.flags as u64,start.elapsed().as_nanos()as u64]);}else{trace_omitted+=1;}}Ok(())
  };
   let mut service=|reader:&mut view::PairReader,io:&mut Hardware|{
@@ -809,6 +817,12 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
   };
  loop{
   if c.command=="rate"&&begin.is_none()&&start.elapsed().as_secs_f64()>=c.warmup{begin_link=interface_counters();begin_network=network.borrow().counts();begin=Some(mark(&mut io,&reader,start)?);deadline=begin.as_ref().unwrap()["time"].as_f64().unwrap()+c.seconds;reader.high_water=0;io.physical_high_water=0;max_service_us=0;max_poll_us=0;io.max_release_gap_us=0;io.last_release=Instant::now();}
+  // Bound waiting even if the final VIEW record is missing or K is very high.
+  if let Some(q)=control && q.finish_pass.load(Ordering::Acquire) && !q.stop.load(Ordering::Acquire)
+     && (q.sweep.is_none() || waiting_boundary.get_or_insert_with(Instant::now).elapsed()>=Duration::from_millis(200)){
+    (q.trace)("switch_boundary_timeout");
+    q.stop.store(true,Ordering::Release);
+  }
   if c.command=="rate"&&(control.map_or(start.elapsed().as_secs_f64()>=deadline||STOP.load(Ordering::Relaxed),|q|q.stop.load(Ordering::Acquire))){
    if let Some(q)=control{draining.set(true);io.stop();(q.trace)("admission_stop");}
    end_link=interface_counters();end_network=network.borrow().counts();end=Some(mark(&mut io,&reader,start)?);break

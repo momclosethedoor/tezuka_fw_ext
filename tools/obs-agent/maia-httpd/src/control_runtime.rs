@@ -200,6 +200,7 @@ impl Mixer {
 
 #[derive(Default)]
 struct Inbox {
+    placement: Option<resident_field::Placement>,
     phase: &'static str,
     next: Option<Value>,
     pending: Option<Value>,
@@ -234,6 +235,7 @@ struct Shared {
     loop_config: Option<Mutex<loop_grid::Store>>,
     wake: Condvar,
     switch: AtomicBool,
+    finish_pass: AtomicBool,
     shutdown: AtomicBool,
     transport: session::Transport,
     controller_ip: IpAddr,
@@ -644,6 +646,17 @@ async fn submit(
             Json(json!({"error":e.to_string()})),
         );
     }
+    // Work on a snapshot before requesting a cut. Recheck admission below,
+    // and reuse placements only on identical physical rows and targets.
+    let placement = if cmd["op"]=="scan" && cmd["run"]==true
+        && let Ok(targets)=resident_field::targets(&cmd["field_targets"]) && !targets.is_empty() {
+        let rows={
+            let q=shared.inbox.lock().unwrap();
+            (q.actual["running"]==true && q.actual["mode"]=="scan" && q.next.is_none()
+                && q.pending.is_none()).then(||q.actual["spectrum"]["positions"].clone())
+        };
+        rows.map(|r|resident_field::Placement::prepare(r,targets))
+    } else {None};
     let mut q = shared.inbox.lock().unwrap();
     if cmd["op"]!="roi" && let Err(error)=check_spectrum_settings(&cmd,q.capabilities["spectrum_abi"]=="OBN5") {
         return (StatusCode::BAD_REQUEST,Json(json!({"error":error.to_string()})));
@@ -719,6 +732,14 @@ async fn submit(
         }
         q.next_map_request = Some((cmd.clone(),clock_ns()));
         return (StatusCode::ACCEPTED,Json(json!({"accepted_id":id})));
+    }
+    if cmd["op"] == "scan" && cmd["run"] == false && shared.finish_pass.load(Ordering::Acquire)
+        && q.next.is_some() && q.pending.is_none() {
+        q.next = Some(cmd.clone());
+        q.queued_ns = clock_ns();
+        shared.switch.store(true,Ordering::Release);
+        shared.wake.notify_one();
+        return (StatusCode::ACCEPTED, Json(json!({"accepted_id":id})));
     }
     if cmd["op"] == "scan" && cmd["run"] == false && q.pending.is_some() && q.next.is_none() {
         if let Some((fd, cookie)) = &q.take_cancel {
@@ -798,11 +819,17 @@ async fn submit(
     if let Some(reason) = tx_conflict(&cmd, &q.actual, q.capabilities["tx_on"] == true) {
         return (StatusCode::CONFLICT, Json(json!({"id":id,"error":reason})));
     }
+    let defer = cmd["op"]=="scan" && cmd["run"]==true && q.actual["mode"]=="scan"
+        && q.actual["running"]==true && q.actual["spectrum"]["sweep_wire_version"]==2
+        && q.actual["prepared_next_version"].is_null() && q.actual["alternative"].is_null()
+        && !shared.switch.load(Ordering::Acquire);
     let id = id.clone();
+    q.placement=placement;
     q.next = Some(cmd);
     q.phase = "accepted";
     q.queued_ns = clock_ns();
-    shared.switch.store(true, Ordering::Release);
+    if defer { shared.finish_pass.store(true,Ordering::Release); }
+    else { shared.switch.store(true, Ordering::Release); }
     shared.wake.notify_one();
     (StatusCode::ACCEPTED, Json(json!({"accepted_id":id})))
 }
@@ -1893,7 +1920,7 @@ fn continuous_with_spectrum(
             let _ = ready.send(state.clone());
         };
         let reader = crate::system_reader::run_controlled(&cfg, &crate::system_reader::RunControl {
-            generation, version, stop: &shared.switch, started: &started,
+            generation, version, stop: &shared.switch, finish_pass: &shared.finish_pass, started: &started,
             trace: &|stage| trace_control(stage, || json!({"id":id,"generation":generation})),
             route: &|_, _, _, _, _| Ok(None), route_released: &|_, _, _| {},
             check: &|| {
@@ -1990,6 +2017,7 @@ fn worker(
             let retry = restart.take();
             queued.or(retry).map(|cmd| {
                 q.pending = Some(cmd.clone());
+                shared.finish_pass.store(false,Ordering::Release);
                 shared.switch.store(false, Ordering::Release);
                 cmd
             })
@@ -2509,15 +2537,16 @@ fn worker(
                     let count=word(setup,8) as usize;
                     let start=40+stride;
                     ensure!(count*32<=stride,"FIELD active map bounds");
+                    let placement=shared.inbox.lock().unwrap().placement.take();
                     let plan=resident_field::Plan::compile(&mut setup[start..start+count*32],
-                        &a["spectrum"],&targets,generation,joint_rows)?;
+                        &a["spectrum"],&targets,generation,joint_rows,placement)?;
                     a["field_watch"]=plan.save(&directory)?;
                     if let Some(desc)=next_spectrum.as_ref() {
                         let count=word(setup,12) as usize;
                         let start=40+2*stride;
                         ensure!(count*32<=stride,"FIELD NEXT map bounds");
                         let plan=resident_field::Plan::compile(&mut setup[start..start+count*32],
-                            desc,&targets,generation+1,joint_rows)?;
+                            desc,&targets,generation+1,joint_rows,None)?;
                         a["field_watch"]["next"]=plan.save(&directory)?;
                     }
                     field_directory=Some(directory);
@@ -2811,6 +2840,7 @@ fn worker(
                 generation,
                 version:initial_version,
                 stop: &shared.switch,
+                finish_pass: &shared.finish_pass,
                 started: &started,
                 trace: &|stage| trace_control(stage, ||json!({"id":id,"generation":generation})),
                 route: &route_fn,
@@ -3460,6 +3490,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         }),
         wake: Condvar::new(),
         switch: AtomicBool::new(false),
+        finish_pass: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         transport: session::Transport::new(),
         controller_ip: c.route.ip(),

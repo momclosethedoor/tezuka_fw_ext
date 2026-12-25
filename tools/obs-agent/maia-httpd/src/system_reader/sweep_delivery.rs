@@ -74,6 +74,12 @@ mod tests {
     }
 
     #[test]
+    fn switch_only_at_final_measured_positions() {
+        let s=SweepSpec::from_layout(vec![Some(0),None,Some(0),None,Some(1),None],"stream").unwrap();
+        assert_eq!((0..12).filter(|i|s.ends_phase(*i)).collect::<Vec<_>>(),[2,4,8,10]);
+    }
+
+    #[test]
     fn a_missing_pass_uses_an_explicit_identity() {
         let data = run(&[100,101,104,105],105);
         assert_eq!(&data[2][..4],b"GEND");
@@ -119,6 +125,10 @@ mod tests {
 enum Mode { Stream, Pass }
 
 impl SweepSpec {
+    pub(super) fn ends_phase(&self, relative: u64) -> bool {
+        self.last.contains(&((relative % self.positions.len() as u64) as usize))
+    }
+
     pub(super) fn streams(&self) -> bool {
         self.mode == Mode::Stream
     }

@@ -541,7 +541,11 @@ impl Cache {
         let memoize = pending["alternative"].is_null() && pending["scan"]["recalibrate"] != true
             && pending["scan"].get("next_ranges").is_none();
         let mut plan_settings = pending["scan"].clone();
-        plan_settings.as_object_mut().unwrap().remove("gain_db");
+        // Only the immutable RF rows are cached. FIELD flags/NCO are applied
+        // to a private copy later. Accumulation and VIEW belong to RunControl.
+        for key in ["gain_db","field_targets","k","hold_k","roi","view_bins","view_delivery"] {
+            plan_settings.as_object_mut().unwrap().remove(key);
+        }
         let key = json!([plan_settings,pending["hardware_profile"]["mixer_if_range_hz"],
             pending["grid_27"],pending["pl_timing_only"],
             pending["xtg1_wait_ticks"],pending["catalog_policy"],pending["route"]["antenna"]]);
