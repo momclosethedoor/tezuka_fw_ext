@@ -7,6 +7,21 @@ const OUTCOME_COPIES: usize = 3;
 const MAX_DROPS: u64 = (1 << 14) - 1;
 pub(super) const HEADER_BYTES: usize = 40;
 
+// Log VIEW codes are monotonic within each visit. Reduce in frequency only.
+pub(super) fn peak_view(input:&[u8], out:&mut [u8;1024])->R<()> {
+    match input.len() {
+        1024 => out.copy_from_slice(input),
+        2048 => for (dst,s) in out.iter_mut().zip(input.chunks_exact(2)) {
+            *dst=s[0].max(s[1]);
+        },
+        4096 => for (dst,s) in out.iter_mut().zip(input.chunks_exact(4)) {
+            *dst=s[0].max(s[1]).max(s[2].max(s[3]));
+        },
+        _ => return Err("unsupported parallel VIEW geometry".into()),
+    }
+    Ok(())
+}
+
 pub(super) fn header(h: Header, generation: u64, outcome: u32) -> [u8; HEADER_BYTES] {
     let mut out = [0; HEADER_BYTES];
     out[..4].copy_from_slice(b"GVW5");
@@ -32,6 +47,19 @@ pub(crate) struct SweepSpec {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn parallel_view_preserves_peak_and_frequency_group() {
+        let mut out=[0;1024];
+        for factor in [1,2,4] {
+            let mut input=vec![0;1024*factor];
+            input[137*factor+factor-1]=203;
+            input[1024*factor-1]=250;
+            peak_view(&input,&mut out).unwrap();
+            assert_eq!((out[137],out[138],out[1023]),(203,0,250));
+        }
+        assert!(peak_view(&[0;512],&mut out).is_err());
+    }
 
     fn run(epochs: &[u64], final_epoch: u64) -> Vec<Vec<u8>> {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();

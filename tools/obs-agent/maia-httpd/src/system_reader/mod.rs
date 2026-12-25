@@ -64,6 +64,7 @@ impl SweepSpec {
  #[serde(default)]mode:u32,#[serde(default)]peak:bool,#[serde(default)]scan:bool,
  #[serde(default)]stream_config:Option<u32>,
  #[serde(default)]hold_k:Option<u32>,
+ #[serde(default)]detector_view:bool,
  #[serde(default)]view_egress:Option<[u32;4]>,
  #[serde(default)]bench_obn3_layout:bool,
  #[serde(default)]bench_obn3_view_only:bool,
@@ -687,7 +688,10 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
   }
   Some(socket)
  } else { None };
- let record_bytes=(if control.is_some(){sweep_delivery::HEADER_BYTES}else{56})+wire_view_bins;
+ if c.detector_view && (!obn5 || fft_bins!=4096 || wire_view_bins<1024 || roi_control.is_none()
+      || control.and_then(|q|q.sweep).is_none()) {return Err("detector VIEW requires OBN5 A/B and ROI".into())}
+ let delivery_bins=if c.detector_view {1024} else {wire_view_bins};
+ let record_bytes=(if control.is_some(){sweep_delivery::HEADER_BYTES}else{56})+delivery_bins;
  let network=std::cell::RefCell::new(UdpBatch::new(record_bytes));let mut status_due=Instant::now();let mut begin_link=Value::Null;let mut end_link=Value::Null;let mut begin_network=serde_json::Value::Null;let mut end_network=serde_json::Value::Null;
  if control.is_some() && let Some(sock)=&socket{
   let mut net=network.borrow_mut();
@@ -704,7 +708,7 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
   if let Some(settings) = paced {
    net.configure_paced(settings, send_view_packets);
    net.unconnected = unconnected;
-  } else if obn5 && matches!(wire_view_bins,1024|2048) && net.max_records==1 &&
+  } else if obn5 && matches!(delivery_bins,1024|2048) && net.max_records==1 &&
      control.and_then(|q|q.sweep).is_some_and(SweepSpec::streams) {
    net.enable_datagram_batch(send_view_datagrams);
   }
@@ -741,6 +745,7 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
    zoom.borrow().as_ref().is_none_or(|stream|stream.keeps_record(h,initial_anchor,next))
   };
  let mut waiting_boundary=None;
+ let mut detector_bins=[0u8;1024];
  let mut sink=|h:Header,overview:&[u8],_owned_full:&[u8]|->R<()>{
    let filtered=filter_anchor.take();
    let header_only=filtered.is_some() && _owned_full.is_empty();
@@ -789,7 +794,14 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
    let mut net=network.borrow_mut();
    if execution.get().is_some_and(|e|h.epoch<e.anchor){net.suppressed+=1;return Ok(())}
    if let Some(sweep)=sweeps.borrow_mut().as_mut() {
-    sweep.accept(h,overview,&mut net,sock);
+    if c.detector_view {
+     let mut reduced=h;
+     reduced.flags=(h.flags & !0x98) | 16;
+     sweep_delivery::peak_view(overview,&mut detector_bins)?;
+     sweep.accept(reduced,&detector_bins,&mut net,sock);
+    }else{
+     sweep.accept(h,overview,&mut net,sock);
+    }
    } else if !overview.is_empty() {
     if net.paced.is_some() && let Some(q) = control {
      net.enqueue_paced(&sweep_delivery::header(h,q.generation,0),overview);

@@ -2697,6 +2697,11 @@ fn worker(
             let settings=actual.borrow()[&mode].clone();
             let mode_index = view_mode(&settings)?;
             let obn5=regs.read(0x50)==0x354e424f;
+            // Opt in per embedded scan. GROI2 retains the original PL grid.
+            let detector_view=roi_only && obn5 && settings["detector_overview"]==true
+                && settings["fft_bins"].as_u64().unwrap_or(4096)==4096
+                && settings["view_bins"].as_u64().is_some_and(|v|v>=1024)
+                && sweep.is_some() && next_spectrum.is_none();
             let view_only = scan && c.bench_obn3_view_only;
             let stream_config=if obn5 {
                 Some(match settings["fft_bins"].as_u64().unwrap_or(4096) {4096=>0,2048=>2,1024=>4,_=>bail!("OBN5 FFT length")})
@@ -2708,7 +2713,8 @@ fn worker(
                 "seconds":1.0,"warmup":0.0,"shift544":c.bench_split544,"bench_obn3_layout":c.bench_obn3_layout,"settling":0,"batch_limit":64,"direct":c.bench_split544,"batch_sync":true,
                 "neon":true,"hot":scan,"scan":scan,"tx_active":tx_active,
                 "stream_config":stream_config,"hold_k":settings["hold_k"],"view_egress":view_egress,"bench_obn3_view_only":view_only,
-                "udp":(!roi_only).then(||c.view.to_string()),"trace_limit":0,"send_after_release":true,"managed_tx":managed_tx});
+                "detector_view":detector_view,
+                "udp":(!roi_only || detector_view).then(||c.view.to_string()),"trace_limit":0,"send_after_release":true,"managed_tx":managed_tx});
             let applied = std::cell::Cell::new(false);
             let initial_version = actual.borrow()["map_version"].as_u64().unwrap_or(0) as u32;
             let started = |h: crate::system_reader::Header, execution: crate::system_reader::Execution| {
@@ -2744,6 +2750,10 @@ fn worker(
                     ("TX_OFF", if managed_tx {Value::Null} else {json!(!tx_active)}),
                 ] {
                     s.insert(k.into(), v);
+                }
+                if detector_view {
+                    s.insert("detector_view_bins".into(),json!(1024));
+                    s.insert("detector_flags".into(),json!((h.flags & !0x98) | 16));
                 }
                 if scan && let Some(field) = &c.field_preview {
                     match field::Watch::start(field, &c.output, &c.boot_id, c.field_video.unwrap_or(c.video), &a["spectrum"])
@@ -3469,6 +3479,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
         "roi":c.roi.is_some(),"roi_exact_bins":c.roi.is_some(),"scan_roi_only":c.roi.is_some(),
         "loop_grid_config":obn5&&c.roi.is_some(),
+        "detector_overview":obn5&&c.roi.is_some(),
         "resident_field":c.resident_field.is_some(),"video_profiles":obn5,
         "video_spectrum":obn5 && regs.read(0xe4)==2,
         "video_manual_tx":demod_tx,
