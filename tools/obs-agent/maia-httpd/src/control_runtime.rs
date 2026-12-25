@@ -3479,7 +3479,6 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "analysis_max_width_hz":if obn5{56_000_000}else{48_000_000},
         "roi":c.roi.is_some(),"roi_exact_bins":c.roi.is_some(),"scan_roi_only":c.roi.is_some(),
         "loop_grid_config":obn5&&c.roi.is_some(),
-        "detector_overview":obn5&&c.roi.is_some(),
         "resident_field":c.resident_field.is_some(),"video_profiles":obn5,
         "video_spectrum":obn5 && regs.read(0xe4)==2,
         "video_manual_tx":demod_tx,
@@ -3492,6 +3491,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "xtg1":guard_info[117]==XTG1,"xtg1_opt_in":xtg1.is_some(),"visit_ack_version":4,
         "mixer_threshold_hz":threshold,"mixer_input_multiplier":mult,"scan_rf_bounds_hz":rf_bounds,
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
+    capabilities["detector_overview"]=json!(obn5 && c.roi.is_some());
     capabilities["video_rx_gain"] = json!(true);
     capabilities["control_tcp_port"] = json!(control_port);
     capabilities["default_fastlock"] = json!(c.fastlock_defaults.is_some());
