@@ -41,6 +41,11 @@ static unsigned long obs_rf_deadline;
 #define OBS_TAKE_CANCEL 0x460a
 #define OBS_TAKE_GET 0x460b
 #define OBS_PS_RF_CLAIM 0x460c
+#define OBS_FIELD_NEXT 0x460d
+#define OBS_FIELD_NEXT_ID 0x314e4648U /* HFN1 */
+static struct file *obs_map_file;
+static u32 obs_field_version;
+static bool obs_static_next;
 #define OBS_TAKE_MS 1000
 #define OBS_OWNER_LEASE_MS 750
 #define OBS_TRACE_LEN 64
@@ -471,6 +476,56 @@ static int obs_validate(struct obs_setup *c,u8 *tables,size_t stride){u32 i,j;
   }
  }return 0;
 }
+/* Same RF map, same catalog, same owner. Only FIELD and its NCO may
+ * differ. CAP2 owns word 3 on joint rows, bits 0..3 of word 7 are RF. */
+static int obs_field_rows(const u8 *base,const u8 *page,u32 count,bool joint)
+{
+ u32 i,j;
+ for(i=0;i<count;i++,base+=32,page+=32){
+  u32 flags=get_unaligned_le32(page+4);
+  bool cap=flags&8,field=flags&32;
+  for(j=0;j<32;j+=4){
+   u32 before=get_unaligned_le32(base+j),after=get_unaligned_le32(page+j);
+   if(j==4){if((before^after)&~32U)return -EINVAL;}
+   else if(j==12&&!cap){if(field?(after>>28):after)return -EINVAL;}
+   else if(j==28&&cap){
+    if(((before^after)&15U)||(field?!joint:(after>>4)))return -EINVAL;
+   }else if(before!=after)return -EINVAL;
+  }
+ }
+ return 0;
+}
+
+/* obs_command_lock is held. Do not reuse the NEXT source until both
+ * the applied version and the free flag agree. No active-page writes. */
+static int obs_field_next(struct file *f,void __user *arg)
+{
+ u32 h[4],size;
+ u8 *page;
+ int r;
+ if(f!=obs_map_file||!obs_held||obs_state!=2||!obs_cfg||obs_static_next)return -EPERM;
+ if(obs_r(0x350)!=0x314d4646)return -EOPNOTSUPP;
+ if(copy_from_user(h,arg,sizeof(h)))return -EFAULT;
+ if(h[0]!=OBS_FIELD_NEXT_ID||h[3]!=obs_cfg->map_count||!h[3]||
+    h[3]>obs_alloc_bytes/32||h[2]<=h[1]||h[2]>0x7ffffffe)return -EINVAL;
+ if(h[1]!=obs_field_version||obs_r(0x22c)!=h[1])return -ESTALE;
+ if(obs_r(0x228)&16)return -EBUSY;
+ size=h[3]*32;
+ page=kvmalloc(size,GFP_KERNEL);
+ if(!page)return -ENOMEM;
+ if(copy_from_user(page,(u8 __user *)arg+sizeof(h),size)){r=-EFAULT;goto done;}
+ r=obs_field_rows(obs_mem[1],page,h[3],obs_r(0x50)==0x354e424f &&
+      (obs_r(0xe4)==1||obs_r(0xe4)==2) && (obs_r(0xe0)&0x100));
+ if(r)goto done;
+ if(obs_r(0x22c)!=h[1]||(obs_r(0x228)&16)){r=-EBUSY;goto done;}
+ memcpy(obs_mem[2],page,size);
+ dma_wmb();
+ obs_w(0x1f8,obs_dma[2]);obs_w(0x1fc,h[3]);obs_w(0x200,h[2]);obs_w(0x220,1);
+ obs_field_version=h[2];
+done:
+ kvfree(page);
+ return r;
+}
 static int obs_install(void __user *arg,bool extended){
  struct obs_setup *cfg;
  void *fresh[3]={};
@@ -570,7 +625,7 @@ static long obs_ioctl(struct file *f,unsigned cmd,unsigned long arg){int r=0,i;u
   words[0]=2;words[1]=READ_ONCE(obs_state);words[2]=READ_ONCE(obs_error);words[3]=atomic_read(&obs_denied);
   for(i=0;i<3;i++)words[4+i]=obs_dma[i];words[7]=obs_alloc_bytes?:4096;words[115]=65535;words[116]=1;
   words[117]=obs_r(OBS_GATE_ID_REG);
-  words[125]=1;words[126]=1;
+  words[125]=1;words[126]=1;words[127]=OBS_FIELD_NEXT_ID;
   if(words[117]==OBS_GATE_ID)obs_gate_snapshot(words);
   words[8]=obs_r(0x64);words[9]=obs_r(0x1e0);words[114]=1;
   for(i=0;i<18;i++)words[16+i]=obs_r(0x224+4*i);
@@ -621,10 +676,16 @@ static long obs_ioctl(struct file *f,unsigned cmd,unsigned long arg){int r=0,i;u
   WRITE_ONCE(obs_rf_deadline,jiffies+msecs_to_jiffies(OBS_OWNER_LEASE_MS));cmd=0x4602;
  }else if(obs_rf_owner && obs_rf_owner!=f){r=-EBUSY;goto out;}
  else if(cmd==0x4602 && obs_cfg && obs_cfg->tx_rf_on){r=-EPERM;goto out;}
+ if(cmd==OBS_FIELD_NEXT){r=obs_field_next(f,(void __user *)arg);goto out;}
  if(cmd==0x4601||cmd==0x4608){
   if(obs_held||obs_r(0x1e0)||obs_r(0x228)&7||obs_r(0x64)!=16){r=-EBUSY;goto out;}
   r=obs_install((void __user *)arg,cmd==0x4608);
+  if(!r){obs_map_file=f;obs_field_version=obs_cfg->version;obs_static_next=false;}
  }else if(cmd>=0x4602&&cmd<=0x4604){
+  if(cmd==0x4603){
+   if(obs_cfg&&obs_field_version!=obs_cfg->version){r=-EBUSY;goto out;}
+   obs_static_next=true;
+  }
   if(cmd==0x4604 && obs_r(OBS_CAP2_ID_REG)==OBS_CAP2_ID){
    u32 state=obs_r(OBS_CAP2_STATUS_REG)&15;
    if(state && state!=5 && state!=6){
@@ -648,6 +709,7 @@ out:mutex_unlock(&obs_command_lock);return r;
 static int obs_file_release(struct inode *inode,struct file *f){
  unsigned long flags;
  mutex_lock(&obs_command_lock);
+ if(obs_map_file==f)obs_map_file=NULL;
  if(obs_ps_rf_owner==f){
   int r;
 

@@ -543,7 +543,7 @@ impl Cache {
         let mut plan_settings = pending["scan"].clone();
         // Only the immutable RF rows are cached. FIELD flags/NCO are applied
         // to a private copy later. Accumulation and VIEW belong to RunControl.
-        for key in ["gain_db","field_targets","k","hold_k","roi","view_bins","view_delivery","detector_overview"] {
+        for key in ["gain_db","field_targets","k","hold_k","roi","view_bins","view_delivery","detector_overview","single_view"] {
             plan_settings.as_object_mut().unwrap().remove(key);
         }
         let key = json!([plan_settings,pending["hardware_profile"]["mixer_if_range_hz"],

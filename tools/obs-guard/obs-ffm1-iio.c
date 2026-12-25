@@ -439,6 +439,19 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
         char key[64];snprintf(key,sizeof key,"OBS_FOCUS_%llu",(unsigned long long)t.generation);
         const char *value=getenv(key);
         unsigned long ms=value?strtoul(value,NULL,10):0;
+        /* A hot target did not exist in this process's launch environment. */
+        char path[1024];
+        int n=snprintf(path,sizeof path,"%s/WAT1-%u.focus",directory,version);
+        if(n>0 && (size_t)n<sizeof path){
+            FILE *file=fopen(path,"rb");
+            if(file){
+                if(!fseek(file,(long)position,SEEK_SET)){
+                    int v=fgetc(file);
+                    if(v>=0 && v<=90) ms=(unsigned long)v;
+                }
+                fclose(file);
+            }
+        }
         s->budget_ticks=ms>=1 && ms<=90 ? (uint32_t)ms*62500 : 0;
         s->version=version;s->position=position;s->generation=t.generation;s->configured=true;
     }
@@ -623,6 +636,7 @@ int main(int argc,char **argv)
     double receipt_time=0;
     int pending=0,draining=0,failed=0;
     struct focus_search focus={0};
+    uint32_t previous_page=0;
     struct acquisition_timing timing={0};
     rc=0;
     problem=NULL;
@@ -739,6 +753,22 @@ int main(int argc,char **argv)
         field_pump(&egress);
         if(expired || (draining && !pending && !egress.count && !(reg[STATUS/4]&FIELD_ACTIVE) &&
            !(reg[LEVEL/4]&FFM_LEVEL_COUNT))) break;
+        /* Retire only our own WAT files, after both the old visit and
+         * all receipts for it have drained. Never infer drain from age. */
+        uint32_t active_page=reg[MAP_VERSION/4];
+        if(!previous_page) previous_page=active_page;
+        if(previous_page && active_page!=previous_page && !pending &&
+           !(reg[STATUS/4]&FIELD_ACTIVE) && !(reg[LEVEL/4]&(FFM_HEAD_AVAILABLE|FFM_LEVEL_COUNT)) &&
+           active_page==reg[MAP_VERSION/4] && active_page &&
+           getenv("OBS_HOT_FIELD")){
+            const char *suffix[]={"bin","json","focus"};
+            for(unsigned i=0;i<3;i++){
+                char path[1024];
+                int n=snprintf(path,sizeof path,"%s/WAT1-%u.%s",argv[1],previous_page,suffix[i]);
+                if(n>0 && (size_t)n<sizeof path) (void)unlink(path);
+            }
+            previous_page=active_page;
+        }
         int search_ms=20;
         if(!draining && !source_failure && !pending)
             search_ms=search_window(&focus,reg,argv[1],&wat,watch_bytes,(uint32_t)ms*62500,&picture);

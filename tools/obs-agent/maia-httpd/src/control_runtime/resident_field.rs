@@ -158,6 +158,106 @@ impl Plan {
     }
 }
 
+pub(super) fn only_field_change(scan:&Value, cmd:&Value)->bool {
+    if scan["field_targets"]==cmd["field_targets"] || cmd["recalibrate"]==true
+        || !cmd["next_ranges"].is_null() {return false;}
+    let mut next=cmd.clone();
+    let Some(o)=next.as_object_mut() else{return false};
+    o.remove("id");
+    for k in ["antenna_bands","mixer","view_egress","tx_attenuation_mdb"] {
+        if !o.contains_key(k) && let Some(v)=scan.get(k) {o.insert(k.into(),v.clone());}
+    }
+    if let Some(v)=scan.get("field_targets"){o.insert("field_targets".into(),v.clone());}
+    else {o.remove("field_targets");}
+    &next==scan
+}
+
+// HFN1 never changes an RF coordinate or the public VIEW generation.
+// Each page starts from the original unmarked rows, including CAP2 jobs.
+pub(super) struct HotPage {
+    clean:Vec<u8>, version:u32, joint:bool,
+    staged:Option<(u32,Value,Instant)>,
+}
+
+impl HotPage {
+    pub(super) fn new(rows:&[u8],version:u32,joint:bool)->Self {
+        Self {clean:rows.to_vec(),version,joint,staged:None}
+    }
+    fn stage(&self,fd:&std::fs::File,dir:&Path,state:&Value,cmd:&Value,
+             placement:Option<Placement>)->Result<(u32,Value,Instant)> {
+        use std::os::fd::AsRawFd;
+        let version=self.version+1;
+        ensure!(version<=0x7fff_fffe,"FIELD version exhausted");
+        let targets=targets(&cmd["field_targets"])?;
+        let mut desc=state["spectrum"].clone();
+        desc["version"]=json!(version);
+        let mut page=vec![0u8;16+self.clean.len()];
+        for (i,w) in [0x314e4648,self.version,version,(self.clean.len()/32) as u32].into_iter().enumerate(){
+            put(&mut page,i*4,w);
+        }
+        page[16..].copy_from_slice(&self.clean);
+        let plan=Plan::compile(&mut page[16..],&desc,&targets,super::clock_ns(),self.joint,placement)?;
+        let rows=plan.summary["assignments"].as_array().unwrap();
+        ensure!(targets.iter().all(|t|rows.iter().any(|r|r["target_id"]==t.target_id)),
+            "no free FIELD visit for one or more targets");
+        let mut focus=vec![0u8;self.clean.len()/32];
+        for r in rows {focus[r["position"].as_u64().unwrap() as usize]=r["focus_ms"].as_u64().unwrap_or(0) as u8;}
+        fs::write(dir.join(format!("WAT1-{version}.focus")),focus)?;
+        let summary=plan.save(dir)?;
+        // All files must be closed before publishing NEXT to hardware.
+        ensure!(unsafe {libc::ioctl(fd.as_raw_fd(),0x460d as libc::c_ulong,page.as_ptr())}==0,
+            "FIELD NEXT rejected: {}",std::io::Error::last_os_error());
+        Ok((version,summary,Instant::now()))
+    }
+    pub(super) fn poll(&mut self, shared:&super::Shared, fd:&std::fs::File, regs:&Registers,
+                       dir:&Path, state:&mut Value)->Result<()> {
+        if let Some((version,summary,since))=&mut self.staged {
+            if regs.read(0x22c)!=*version || regs.read(0x228)&16!=0 {
+                ensure!(since.elapsed()<Duration::from_secs(30),"FIELD NEXT did not apply");
+                return Ok(());
+            }
+            let epoch=||u64::from(regs.read(0x238))|(u64::from(regs.read(0x23c))<<32);
+            let anchor=epoch();
+            if epoch()!=anchor || regs.read(0x22c)!=*version{return Ok(());}
+            let base=state["spectrum"]["map_epoch"].as_u64().context("missing RF anchor")?;
+            ensure!(anchor>base && (anchor-base)%(self.clean.len()/32) as u64==0,
+                "FIELD NEXT not on a full RF wrap");
+            let mut q=shared.inbox.lock().unwrap();
+            let (request,at)=q.next_map_request.take().context("missing FIELD request")?;
+            self.version=*version;
+            summary["epoch"]=json!(anchor);
+            state["field_watch"]=summary.take();
+            state["spectrum"]["field_version"]=json!(self.version);
+            state["scan"]["field_targets"]=request["field_targets"].clone();
+            q.actual["scan"]=state["scan"].clone();
+            q.actual["field_watch"]=state["field_watch"].clone();
+            q.actual["spectrum"]["field_version"]=json!(self.version);
+            q.applied_id=request["id"].clone();
+            q.receipt_ns=super::clock_ns();
+            q.command_timing=json!({"id":q.applied_id,"received_ns":at.to_string(),
+                "completed_ns":q.receipt_ns.to_string(),"field_next":true});
+            q.error=Value::Null;
+            self.staged=None;
+            return Ok(());
+        }
+        let (cmd,placement)={
+            let mut q=shared.inbox.lock().unwrap();
+            let Some((cmd,_))=q.next_map_request.as_ref() else{return Ok(())};
+            (cmd.clone(),q.placement.take())
+        };
+        match self.stage(fd,dir,state,&cmd,placement) {
+            Ok(page)=>self.staged=Some(page),
+            Err(error)=>{
+                let mut q=shared.inbox.lock().unwrap();
+                q.next_map_request=None;
+                q.failed_id=cmd["id"].clone();
+                q.error=json!(error.to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Session {
     child: Child,
     reported_exit: bool,
@@ -168,9 +268,10 @@ const FFM1_SESSION: usize = 0x354;
 
 impl Session {
     pub(super) fn start(config: &Config, directory: &Path, peer: SocketAddr, regs: &Registers,
-        targets: &[Target], mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
+        targets: &[Target], hot:bool, mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
         let log=directory.join("collector.log");
         let mut command=Command::new(&config.collector);
+        if hot { command.env("OBS_HOT_FIELD","1"); }
         command.arg(directory).arg(config.timeout_ms.to_string())
             .env("OBS_FFM1_HOST",peer.ip().to_string()).env("OBS_FFM1_PORT",peer.port().to_string());
         for target in targets {

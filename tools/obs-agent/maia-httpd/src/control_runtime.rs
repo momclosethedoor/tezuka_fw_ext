@@ -661,6 +661,13 @@ async fn submit(
         if let Err(error) = resolved {
             return (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()})));
         }
+        // A single real PL grid serves both the detector and client viewport.
+        // Apply the floor after resolving "loop", never upsample on the host.
+        if cmd["single_view"]==true && cmd["fft_bins"].as_u64().unwrap_or(4096)==4096 {
+            let bins=cmd["view_bins"].as_u64().unwrap_or(2048).max(2048);
+            cmd["view_bins"]=json!(bins);
+            if cmd["roi"]["source"]=="view" {cmd["roi"]["view_bins"]=json!(bins);}
+        }
     }
     let id = &cmd["id"];
     if let Err(e) = validate(&cmd) {
@@ -846,6 +853,12 @@ async fn submit(
         && q.actual["running"]==true && q.actual["spectrum"]["sweep_wire_version"]==2
         && q.actual["prepared_next_version"].is_null() && q.actual["alternative"].is_null()
         && !shared.switch.load(Ordering::Acquire);
+    if defer && q.actual["hot_field"]==true &&
+        resident_field::only_field_change(&q.actual["scan"],&cmd) {
+        q.placement=placement;
+        q.next_map_request=Some((cmd.clone(),clock_ns()));
+        return (StatusCode::ACCEPTED,Json(json!({"accepted_id":id})));
+    }
     let id = id.clone();
     q.placement=placement;
     q.next = Some(cmd);
@@ -1330,7 +1343,7 @@ fn gate_receipt(words: &[u32; 128], spectrum: &Value) -> Value {
     let on = status & 2 != 0;
     let slot = (status >> 3) & 7;
     let bound = words[117] == XTG1 && status & 0x1c5 == 0x45
-        && spectrum["version"] == words[120] && count > 0
+        && spectrum.get("field_version").unwrap_or(&spectrum["version"]) == &words[120] && count > 0
         && spectrum["map_epoch"].as_u64().is_some_and(|start|
             epoch.checked_sub(start).is_some_and(|e| e % count as u64 == position as u64))
         && expected["tx_gate_requested"] == on
@@ -2095,6 +2108,7 @@ fn worker(
         pending["prepared_next_version"] = Value::Null;
         pending["failed_plan"] = Value::Null;
         pending["field_watch"] = Value::Null;
+        pending["hot_field"] = json!(false);
         let (radio_lock, lock_error) = if manual && pending["xtg1_wait_ticks"].is_number()
             && (matches!(op,"antennas"|"catalog_boot"|"restore_hardware_profile"|"calibrate_fastlock"|"calibrate_defaults"
                 |"import_fastlock_bank"|"use_factory_fastlock"
@@ -2523,6 +2537,7 @@ fn worker(
             let mut next_spectrum = None;
             let mut next_sweep = None;
             let mut field_directory = None;
+            let mut field_page=None;
             let targets = if mode=="scan" {resident_field::targets(&actual.borrow()["scan"]["field_targets"])?}
                 else {Vec::new()};
             let roi_only = mode == "scan" && actual.borrow()["scan"].get("roi").is_some();
@@ -2548,7 +2563,12 @@ fn worker(
                         next_spectrum = Some(second);
                     }
                 }
-                if !targets.is_empty() {
+                let hot=mode=="scan" && next_spectrum.is_none() && sweep.is_some()
+                    && a["alternative"].is_null() && a["scan"]["planner_version"]==2
+                    && c.resident_field.is_some() && c.field_preview.is_none()
+                    && regs.read(0x350)==0x314d4646 && guard_cmd(&guard_fd,0x4605)?[127]==0x314e4648;
+                a["hot_field"]=json!(hot);
+                if !targets.is_empty() || hot {
                     ensure!(c.resident_field.is_some() && regs.read(0x350)==0x314d4646
                         && a["spectrum"]["sweep_wire_version"]==2,
                         "resident FIELD requires FLD2/FFM1 and the physical A/B map");
@@ -2560,6 +2580,10 @@ fn worker(
                     let count=word(setup,8) as usize;
                     let start=40+stride;
                     ensure!(count*32<=stride,"FIELD active map bounds");
+                    if hot {
+                        field_page=Some(resident_field::HotPage::new(&setup[start..start+count*32],
+                            word(setup,16),joint_rows));
+                    }
                     let placement=shared.inbox.lock().unwrap().placement.take();
                     let plan=resident_field::Plan::compile(&mut setup[start..start+count*32],
                         &a["spectrum"],&targets,generation,joint_rows,placement)?;
@@ -2680,7 +2704,7 @@ fn worker(
             if let Some(directory)=field_directory.as_ref() {
                 let mut renewed=Instant::now();
                 let session=resident_field::Session::start(c.resident_field.as_ref().unwrap(),
-                    directory,c.field_video.unwrap_or(c.video),&regs,&targets,||{
+                    directory,c.field_video.unwrap_or(c.video),&regs,&targets,field_page.is_some(),||{
                         ensure!(!shared.switch.load(Ordering::Acquire),"FFM1 startup cancelled");
                         if guard_rf && renewed.elapsed()>=Duration::from_millis(80) {
                             guard_cmd(&guard_fd,0x4606)?;
@@ -2697,8 +2721,9 @@ fn worker(
             let settings=actual.borrow()[&mode].clone();
             let mode_index = view_mode(&settings)?;
             let obn5=regs.read(0x50)==0x354e424f;
-            // Opt in per embedded scan. GROI2 retains the original PL grid.
-            let detector_view=roi_only && obn5 && settings["detector_overview"]==true
+            let host_roi=roi_only && obn5 && settings["single_view"]==true &&
+                settings["roi"]["source"]=="view" && sweep.is_some() && next_spectrum.is_none();
+            let detector_view=roi_only && !host_roi && obn5 && settings["detector_overview"]==true
                 && settings["fft_bins"].as_u64().unwrap_or(4096)==4096
                 && settings["view_bins"].as_u64().is_some_and(|v|v>=1024)
                 && sweep.is_some() && next_spectrum.is_none();
@@ -2714,7 +2739,7 @@ fn worker(
                 "neon":true,"hot":scan,"scan":scan,"tx_active":tx_active,
                 "stream_config":stream_config,"hold_k":settings["hold_k"],"view_egress":view_egress,"bench_obn3_view_only":view_only,
                 "detector_view":detector_view,
-                "udp":(!roi_only || detector_view).then(||c.view.to_string()),"trace_limit":0,"send_after_release":true,"managed_tx":managed_tx});
+                "udp":(!roi_only || host_roi || detector_view).then(||c.view.to_string()),"trace_limit":0,"send_after_release":true,"managed_tx":managed_tx});
             let applied = std::cell::Cell::new(false);
             let initial_version = actual.borrow()["map_version"].as_u64().unwrap_or(0) as u32;
             let started = |h: crate::system_reader::Header, execution: crate::system_reader::Execution| {
@@ -2751,7 +2776,11 @@ fn worker(
                 ] {
                     s.insert(k.into(), v);
                 }
-                if detector_view {
+                if host_roi {
+                    s.insert("host_roi".into(),settings["roi"].clone());
+                    s.insert("detector_view_bins".into(),json!(crate::system_reader::view_bins(h)));
+                    s.insert("detector_flags".into(),json!(h.flags));
+                } else if detector_view {
                     s.insert("detector_view_bins".into(),json!(1024));
                     s.insert("detector_flags".into(),json!((h.flags & !0x98) | 16));
                 }
@@ -2773,6 +2802,7 @@ fn worker(
                 applied.set(true);
             };
             let stage_sent = std::cell::Cell::new(false);
+            let field_page=RefCell::new(field_page);
             let next_epoch = std::cell::Cell::new(None);
             let next_gen = generation + 1;
             let next_version = next_spectrum.as_ref().and_then(|s|s["version"].as_u64()).map(|v|v as u32);
@@ -2859,7 +2889,7 @@ fn worker(
                 let q = shared.inbox.lock().unwrap();
                 if !applied.get() && (roi_only || q.actual["scan"].get("roi").is_some()) { None } else { q.roi }
             };
-            let roi=if let Some(peer)=c.roi.or(c.bench_roi).filter(|_| scan && (obn5 || !c.bench_full_compact_tcp || mode_index == 0)) {
+            let roi=if let Some(peer)=c.roi.or(c.bench_roi).filter(|_| !host_roi && scan && (obn5 || !c.bench_full_compact_tcp || mode_index == 0)) {
                 let a=actual.borrow();
                 let initial=crate::system_reader::RoiMap::from_descriptor(&a["spectrum"],initial_version,generation)
                     .map_err(anyhow::Error::msg)?;
@@ -2884,8 +2914,19 @@ fn worker(
                         q.route_last["pl_continue_arm_ns"] = json!(clock_ns().to_string());
                     }
                 },
-                progress: &|sample| {
+                progress: &|mut sample| {
                     let mut q = shared.inbox.lock().unwrap();
+                    // Report RF progress in the original sweep coordinates only
+                    // for a verified FIELD-only wrap of this DMA run.
+                    if q.actual["hot_field"]==true && q.actual["dma_run"]==sample["run"]
+                        && q.actual["field_watch"]["version"]==sample["version"]
+                        && q.actual["field_watch"]["epoch"].is_number()
+                        && q.actual["field_watch"]["epoch"]==sample["map_epoch"] {
+                        sample["physical_version"]=sample["version"].clone();
+                        sample["generation"]=json!(generation);
+                        sample["version"]=q.actual["spectrum"]["version"].clone();
+                        sample["map_epoch"]=q.actual["spectrum"]["map_epoch"].clone();
+                    }
                     if progress_matches(&sample,&q.actual) {
                         q.last_progress = sample.clone();
                         q.progress = sample;
@@ -2943,6 +2984,12 @@ fn worker(
                         {
                             return Err("manual TX owner or carrier lost".into());
                         }
+                    }
+                    if applied.get() && !shared.switch.load(Ordering::Acquire)
+                        && let Some(page)=field_page.borrow_mut().as_mut()
+                        && let Some(directory)=field_directory.as_deref() {
+                        page.poll(&shared,&guard_fd,&regs,directory,&mut actual.borrow_mut())
+                            .map_err(|e|e.to_string())?;
                     }
                     if next_version.is_some() && !stage_sent.get()
                         && !shared.switch.load(Ordering::Acquire) {
@@ -3492,6 +3539,8 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "mixer_threshold_hz":threshold,"mixer_input_multiplier":mult,"scan_rf_bounds_hz":rf_bounds,
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
     capabilities["detector_overview"]=json!(obn5 && c.roi.is_some());
+    capabilities["single_view"]=json!(obn5 && c.roi.is_some());
+    capabilities["field_next"]=json!(guard_info[127]==0x314e4648 && c.resident_field.is_some());
     capabilities["video_rx_gain"] = json!(true);
     capabilities["control_tcp_port"] = json!(control_port);
     capabilities["default_fastlock"] = json!(c.fastlock_defaults.is_some());
