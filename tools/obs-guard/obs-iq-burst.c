@@ -58,10 +58,11 @@ int main(int argc,char **argv){
     int mix=argc==6 && strcmp(argv[3],"mix")==0;
     uint64_t pll=mix?strtoull(argv[5],NULL,10):0;
     int tuned=mix || (argc==5 && strcmp(argv[3],"rx")==0);
-    CHECK(argc==3||argc==4||tuned,"usage: iq-burst ms bits [active RF map version | rx Hz]");
+    CHECK(argc==3||argc==4||tuned,"usage: iq-burst ms bits [active RF map version | rx Hz | mix Hz PLL]");
     int ms=atoi(argv[1]),bits=atoi(argv[2]);
     uint32_t version=argc==4?strtoul(argv[3],NULL,10):0;
-    CHECK(argc==3||version,"invalid version");
+    /* Only the four-argument sweep form carries a map version. */
+    CHECK(argc!=4||version,"invalid version");
     CHECK((bits==8||bits==12||bits==16)&&ms>=0&&ms<=(bits==8?1000:bits==12?700:500),"duration/bits");
     lease("/run/obs-recording.lock");
     int radio=-1,obs=-1;

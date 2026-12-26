@@ -688,7 +688,7 @@ async fn iq_burst(State(shared): State<Arc<Shared>>,Json(req):Json<Value>)
         struct Reset;
         impl Drop for Reset {fn drop(&mut self){IQ_STREAM.store(false,Ordering::Release);}}
         let _reset=Reset;
-        // Only a previously acknowledged FIELD position can supply the LO.
+        // Only a previously acknowledged RF visit can supply the LO.
         // The helper emits its header after DDR is finished and RX is restored.
         let mut radio=None;
         let mut lo=tx::Carrier::default();
@@ -2492,6 +2492,17 @@ fn worker(
                             let rf=if before["mode"]=="analysis" {
                                 ensure!(i==0 && before["analysis"]["auto_lo"]==true,"automatic analysis only");
                                 int(&before["analysis"],"center_hz",70_000_000,18_000_000_000)?
+                            } else if point.get("probe_hz").is_some() {
+                                // A digital probe has no FIELD assignment. Bind the carrier
+                                // to this confirmed scan visit; never accept an LO from the host.
+                                let hz=int(&point,"probe_hz",70_000_000,18_000_000_000)?;
+                                ensure!(before["running"]==true && visit["rx_available"]==true
+                                    && visit["transition_only"]!=true && visit["mixer"]==point["mixer"]
+                                    && point.get("target_id").is_none()
+                                    && visit["rf_ranges"].as_array().is_some_and(|ranges|ranges.iter().any(|r| {
+                                        matches!((r[0].as_u64(),r[1].as_u64()),(Some(a),Some(b)) if a<=hz && hz<b)
+                                    })), "probe outside active RF visit");
+                                hz
                             } else {
                                 let assignment=before["field_watch"]["assignments"].as_array()
                                     .and_then(|v|v.iter().find(|t| t["position"]==point["position"]
@@ -3802,6 +3813,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["iq_burst"]=json!([8,12]);
     capabilities["iq_exclusive"]=capabilities["task_map"].clone();
     capabilities["iq_point"]=json!(manual && c.external_mixer.is_none());
+    capabilities["iq_probe"]=json!(manual && c.external_mixer.is_none());
     capabilities["analysis_auto_lo"]=json!(manual && c.external_mixer.is_none());
     capabilities["field_profiles"]=json!(["full","color","luma"]);
     capabilities["weak_sync_marks"]=json!(regs.read(0x3b4)==0x314b5354);
