@@ -86,7 +86,8 @@ static void picture_lane(struct field_picture *p)
 
 static void picture_target(struct field_picture *p,const struct watch_table *wat)
 {
-    if(p->track || !wat->rows || wat->version!=p->visit.version || p->visit.position>=wat->count) return;
+    if(p->track || !table_matches(wat,p->visit.version,p->visit.task_revision) ||
+       p->visit.position>=wat->count) return;
     struct watch_target t=watch_row(wat,p->visit.position);
     if(!t.enabled || !t.generation) return;
     struct target_tracking *slot=p->tracks;
@@ -315,7 +316,7 @@ static void picture_inspect(struct field_picture *p,const struct preview_history
 {
     if(!p->visit.visit_offsets || p->sync.rejected || through<=p->first) return;
     if(!p->marker_checked) {
-        const uint8_t header[]={128,128,128,WATCH_REAL8_CODE};
+        const uint8_t header[]={128,128,128,WATCH_REAL8_CODE | (soft_marks?SOFT_SEGMENT:0)};
         if(p->first<sizeof header || p->first-sizeof header<h->consumed-h->retained) {
             p->sync.rejected=true; return;
         }
@@ -350,7 +351,7 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
 {
     *published=0;
     if(!o->started || (o->outcome!=1 && o->outcome!=2 && o->outcome!=4)) return PREVIEW_READY;
-    if(wat->version!=o->version || o->position>=wat->count) return PREVIEW_INVALID;
+    if(!table_matches(wat,o->version,o->task_revision) || o->position>=wat->count) return PREVIEW_INVALID;
     struct watch_target t=watch_row(wat,o->position);
     if(!t.enabled || t.code!=WATCH_REAL8_CODE) return PREVIEW_INVALID;
     bool native=o->outcome==1;
@@ -472,14 +473,14 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
         "\"delivery\":\"selected\",\"started\":1,\"error\":0,\"first\":0,\"end\":%zu,"
         "\"fm_triggered\":true,\"active_rows\":%u,\"field_first_byte\":0,\"finite_field\":%s,"
         "\"qualified_field\":%s,\"estimated_field\":%s,\"epoch_proven\":%s,\"focus_expired\":%s,"
-        "\"arm_released\":%s%s%s}",
+        "\"arm_released\":%s,\"task_revision\":%u,\"weak_sync_marks\":%s%s%s}",
         (unsigned long long)o->epoch,o->version,o->position,(unsigned long long)t.hz,
         (unsigned long long)wat->revision,(unsigned long long)t.generation,(uint32_t)start,
         (uint32_t)(start+length),o->outcome,native?length:0,
         ((native && length>=254000 && length<=258000) || (!native && o->visit_offsets && p->selected_ntsc))?240u:288u,
         qualified,qualified,native?"false":"true",qualified,
         o->focus_expired?"true":"false",!native && o->visit_offsets && p->sync.release_requested?"true":"false",
-        visit_bounds,geometry);
+        o->task_revision,soft_marks?"true":"false",visit_bounds,geometry);
     if(n<0 || (size_t)n>=sizeof meta) return PREVIEW_INVALID;
     if(field_queue(q,meta,p->bytes,length,monotonic())) return PREVIEW_LOST;
     *published=length;

@@ -2543,6 +2543,7 @@ fn worker(
             let mut next_sweep = None;
             let mut field_directory = None;
             let mut field_page=None;
+            let mut initial_tasks=None;
             let targets = if mode=="scan" {resident_field::targets(&actual.borrow()["scan"]["field_targets"])?}
                 else {Vec::new()};
             let roi_only = mode == "scan" && actual.borrow()["scan"].get("roi").is_some();
@@ -2571,7 +2572,9 @@ fn worker(
                 let hot=mode=="scan" && next_spectrum.is_none() && sweep.is_some()
                     && a["alternative"].is_null() && a["scan"]["planner_version"]==2
                     && c.resident_field.is_some() && c.field_preview.is_none()
-                    && regs.read(0x350)==0x314d4646 && guard_cmd(&guard_fd,0x4605)?[127]==0x314e4648;
+                    && regs.read(0x350)==0x314d4646 && matches!(guard_cmd(&guard_fd,0x4605)?[127],0x314e4648|0x314b5354);
+                let tasks=hot && regs.read(0x3b4)==0x314b5354 && guard_cmd(&guard_fd,0x4605)?[127]==0x314b5354
+                    && std::env::var_os("OBS_LEGACY_FIELD").is_none();
                 a["hot_field"]=json!(hot);
                 if !targets.is_empty() || hot {
                     ensure!(c.resident_field.is_some() && regs.read(0x350)==0x314d4646
@@ -2587,12 +2590,16 @@ fn worker(
                     ensure!(count*32<=stride,"FIELD active map bounds");
                     if hot {
                         field_page=Some(resident_field::HotPage::new(&setup[start..start+count*32],
-                            word(setup,16),joint_rows));
+                            word(setup,16),joint_rows,tasks));
                     }
                     let placement=shared.inbox.lock().unwrap().placement.take();
-                    let plan=resident_field::Plan::compile(&mut setup[start..start+count*32],
+                    let mut scratch=Vec::new();
+                    if tasks { scratch.extend_from_slice(&setup[start..start+count*32]); }
+                    let entries=if tasks {scratch.as_mut_slice()} else {&mut setup[start..start+count*32]};
+                    let plan=resident_field::Plan::compile(entries,
                         &a["spectrum"],&targets,generation,joint_rows,placement)?;
-                    a["field_watch"]=plan.save(&directory)?;
+                    if tasks {initial_tasks=Some(plan);}
+                    else {a["field_watch"]=plan.save(&directory)?;}
                     if let Some(desc)=next_spectrum.as_ref() {
                         let count=word(setup,12) as usize;
                         let start=40+2*stride;
@@ -2665,6 +2672,10 @@ fn worker(
                     0x4601
                 };
                 let loaded = guard(&guard_fd, load_cmd, setup.as_mut_ptr().cast())?;
+                if let Some(plan)=initial_tasks.take() {
+                    actual.borrow_mut()["field_watch"]=field_page.as_mut().unwrap()
+                        .publish_tasks(&guard_fd,&regs,field_directory.as_ref().unwrap(),&plan)?;
+                }
                 trace_control("map_loaded", ||json!({"id":id,"generation":generation,"version":word(setup,16)}));
                 let load_us = load_start.elapsed().as_micros() as u64;
                 shared.inbox.lock().unwrap().phase = "applying";
@@ -3551,7 +3562,8 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["detector_overview"]=json!(obn5 && c.roi.is_some());
     capabilities["single_view"]=json!(obn5 && c.roi.is_some());
     capabilities["field_events"]=json!(true);
-    capabilities["field_next"]=json!(guard_info[127]==0x314e4648 && c.resident_field.is_some());
+    capabilities["field_next"]=json!(matches!(guard_info[127],0x314e4648|0x314b5354) && c.resident_field.is_some());
+    capabilities["task_map"]=json!(guard_info[127]==0x314b5354 && c.resident_field.is_some());
     capabilities["video_rx_gain"] = json!(true);
     capabilities["control_tcp_port"] = json!(control_port);
     capabilities["default_fastlock"] = json!(c.fastlock_defaults.is_some());

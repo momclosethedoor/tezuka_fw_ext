@@ -92,6 +92,13 @@ jobs:
           fi
           cargo +1.94.0 build --locked --release --target armv7-unknown-linux-gnueabihf --manifest-path tools/obs-agent/maia-httpd/Cargo.toml --bin maia-httpd --config "target.armv7-unknown-linux-gnueabihf.linker=\"$OPENBLAS_CC\"" "${bench_args[@]}"
           mkdir agent-artifact
+          kernel="$PWD/output/nano/build/linux-custom"
+          cross="$PWD/output/nano/host/bin/arm-linux-"
+          python3 tools/obs-dma/check_kernel.py "$kernel"
+          make -C "$kernel" M="$PWD/tools/obs-dma" ARCH=arm CROSS_COMPILE="$cross" modules
+          make -C "$kernel" M="$PWD/tools/obs-guard" ARCH=arm CROSS_COMPILE="$cross" modules
+          cp tools/obs-guard/obs_ad9361.ko agent-artifact/
+          $OPENBLAS_CC -O2 -Wall tools/obs-guard/obs-task-map.c -o agent-artifact/obs-task-map
           cp tools/obs-agent/maia-httpd/target/armv7-unknown-linux-gnueabihf/release/maia-httpd agent-artifact/
           $OPENBLAS_CC -O2 -Wall tools/obs-guard/obs-field1.c -ldl -o agent-artifact/obs-field1
           $OPENBLAS_CC -O2 -Wall -Wextra -Werror -fPIC -pie "${ffm_args[@]}" tools/obs-guard/obs-ffm1-iio.c -pthread -ldl -lm -o agent-artifact/obs-ffm1-iio
@@ -104,7 +111,7 @@ jobs:
           cp board/tezuka/nano/overlay_goofy/usr/sbin/goofy_lease.sh agent-artifact/
           cp board/tezuka/nano/overlay_goofy/usr/lib/goofy/video-ready.sh agent-artifact/
           cd agent-artifact
-          sha256sum maia-httpd obs-field1 obs-ffm1-iio goofy_lease.sh video-ready.sh elf.txt source-sha256.txt > SHA256SUMS
+          sha256sum obs_ad9361.ko obs-task-map maia-httpd obs-field1 obs-ffm1-iio goofy_lease.sh video-ready.sh elf.txt source-sha256.txt > SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           name: obs007c-main-agent

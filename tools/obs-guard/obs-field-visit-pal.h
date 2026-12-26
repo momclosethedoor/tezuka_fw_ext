@@ -4,6 +4,7 @@
 #include "obs-field-pal-raster.h"
 #include <stdbool.h>
 #include <math.h>
+static bool soft_marks;
 
 enum { PAL_BINS=128, PAL_FIELD_BYTES=307200, PAL_PICTURE_BYTES=306500 };
 static const double pal_line_samples=983.04;
@@ -292,20 +293,33 @@ static void visit_pal_update(struct visit_pal *s,const struct preview_history *h
     while(cursor+2<through) {
         size_t at=(size_t)(cursor%h->capacity), n=h->capacity-at;
         if(n>through-cursor-2) n=(size_t)(through-cursor-2);
-        const uint8_t *m=memchr(h->bytes+at,128,n);
+        const uint8_t *base=h->bytes+at;
+        /* Bound rescans of the strong-marker suffix on candidate-only
+         * lines to one PAL line rounded up to a power of two. */
+        if(soft_marks && n>1024) n=1024;
+        const uint8_t *m=memchr(base,128,n);
+        /* A candidate may refine an existing phase only after independent
+         * tip/blank checks below. It never seeds a run of trusted marks. */
+        if(soft_marks && (s->depth || s->prior)) {
+            const uint8_t *candidate=memchr(base,129,m?(size_t)(m-base):n);
+            if(candidate) m=candidate;
+        }
         if(!m) { cursor+=n; continue; }
         cursor+=(size_t)(m-(h->bytes+at));
-        if(h->bytes[(cursor+1)%h->capacity]==128 && h->bytes[(cursor+2)%h->capacity]==128) {
+        bool trusted=*m==128;
+        if(trusted && h->bytes[(cursor+1)%h->capacity]==128 && h->bytes[(cursor+2)%h->capacity]==128) {
             s->rejected=true; return;
         }
         unsigned pos=(unsigned)(cursor-first);
         double period=visit_line(s);
         if(pos>=s->marked_through && pos+115<end) {
-            double delta=pos-s->last_mark;
-            s->mark_run=fabs(delta-period)<=2 ? s->mark_run+1 : 1;
-            s->last_mark=pos;
+            if(trusted) {
+                double delta=pos-s->last_mark;
+                s->mark_run=fabs(delta-period)<=2 ? s->mark_run+1 : 1;
+                s->last_mark=pos;
+            }
             s->marked_through=pos+1;
-            if(s->mark_run>=24 && (!s->depth || s->from_marks)) {
+            if(trusted && s->mark_run>=24 && (!s->depth || s->from_marks)) {
                 struct pal_window w={h->bytes,h->capacity,(size_t)(cursor%h->capacity)};
                 double tip=pal_level(w,18), blank=pal_level(w,96);
                 if(fabs(blank-tip)>=4) {
@@ -341,7 +355,7 @@ static void visit_pal_update(struct visit_pal *s,const struct preview_history *h
             int squares=0;
             for(int i=0;i<PAL_BINS;i++,sample+=bin_step) {
                 int v=visit_sample(&w,sample>>16);
-                if(v==-128) continue;
+                if(v==-128 || (soft_marks && v==-127)) continue;
                 s->windows[0].sum[i]+=v;
                 s->windows[0].count[i]++;
                 squares+=v*v;

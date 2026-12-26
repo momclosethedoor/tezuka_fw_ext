@@ -232,7 +232,7 @@ struct observation {
     uint32_t version,position,outcome,started,first,end;
     bool focus_expired;
     bool visit_offsets;
-    uint32_t origin, limit;
+    uint32_t origin, limit, task_revision;
 };
 #include "obs-fsb1-stream.h"
 
@@ -357,7 +357,7 @@ static struct observation get_head(volatile uint32_t *reg)
     __sync_synchronize();
     struct observation o={.epoch=words[0]|((uint64_t)words[1]<<32),.version=words[2],
         .position=words[3]&65535,.outcome=(words[3]>>16)&15,.started=(words[3]>>20)&1,
-        .first=words[4],.end=words[5]};
+        .first=words[4],.end=words[5],.task_revision=task_supported ? words[3]>>21 : 0};
     if(visit_offsets && o.started) {
         o.visit_offsets=true;
         o.origin=reg[RFV_HEAD_ORIGIN/4];
@@ -365,10 +365,14 @@ static struct observation get_head(volatile uint32_t *reg)
     }
     return o;
 }
-static int load_version(const char *directory,uint32_t version,struct watch_table *wat,uint8_t *data)
+static int load_version(const char *directory,uint32_t version,uint32_t revision,
+                        struct watch_table *wat,uint8_t *data)
 {
+    if(table_matches(wat,version,revision)) return 0;
+    *wat=(struct watch_table){0};
     char path[1024];
-    int n=snprintf(path,sizeof path,"%s/WAT1-%u.bin",directory,version);
+    int n=revision ? snprintf(path,sizeof path,"%s/WAT1-task-%u.bin",directory,revision) :
+                     snprintf(path,sizeof path,"%s/WAT1-%u.bin",directory,version);
     if(n<0 || (size_t)n>=sizeof path) return -1;
     FILE *f=fopen(path,"rb");
     if(!f) return -1;
@@ -376,12 +380,17 @@ static int load_version(const char *directory,uint32_t version,struct watch_tabl
     size_t len=fread(data,1,limit,f);
     int bad=ferror(f) || len==limit;
     if(fclose(f) || bad || watch_table_read(wat,data,len,WATCH_RESIDENT_MAX,13000000000ull)) return -1;
-    return wat->version==version?0:-1;
+    if(wat->version!=(revision?revision:version)) {
+        *wat=(struct watch_table){0};
+        return -1;
+    }
+    wat->task_revision=revision;
+    return 0;
 }
 /* The hardware deadline covers acquisition, capture and DMA. Only shorten the
  * opening-boundary search. FSB live phases 1 and 2 have an acquired field. */
 struct focus_search {
-    uint32_t version, position, budget_ticks;
+    uint32_t version, position, budget_ticks, task_revision;
     uint64_t generation, expired[OBS_FFM1_RECEIPTS];
     bool configured;
 };
@@ -428,20 +437,24 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
                          const struct field_picture *picture) {
     if (!(reg[STATUS/4]&1) || reg[FSB_LIVE/4]!=0) return 20;
     uint32_t seq=reg[OBS_FFM1_STARTED/4], version=reg[MAP_VERSION/4], position=reg[MAP_POSITION/4];
-    if (wat->version!=version && load_version(directory,version,wat,data)) {
+    uint32_t revision=task_revision(reg);
+    if (load_version(directory,version,revision,wat,data)) {
         *wat=(struct watch_table){0};
         return 20;
     }
     if (position>=wat->count) return 20;
     struct watch_target t=watch_row(wat,position);
     if (!t.enabled) return 20;
-    if (!s->configured || s->version!=version || s->position!=position || s->generation!=t.generation) {
+    if (!s->configured || s->version!=version || s->task_revision!=revision ||
+        s->position!=position || s->generation!=t.generation) {
+        s->task_revision=revision;
         char key[64];snprintf(key,sizeof key,"OBS_FOCUS_%llu",(unsigned long long)t.generation);
         const char *value=getenv(key);
         unsigned long ms=value?strtoul(value,NULL,10):0;
         /* A hot target did not exist in this process's launch environment. */
         char path[1024];
-        int n=snprintf(path,sizeof path,"%s/WAT1-%u.focus",directory,version);
+        int n=revision ? snprintf(path,sizeof path,"%s/WAT1-task-%u.focus",directory,revision) :
+                         snprintf(path,sizeof path,"%s/WAT1-%u.focus",directory,version);
         if(n>0 && (size_t)n<sizeof path){
             FILE *file=fopen(path,"rb");
             if(file){
@@ -462,7 +475,7 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
     uint32_t budget=s->budget_ticks?s->budget_ticks:hard_ticks;
     if(visit_offsets) {
         bool same=picture->active && picture->visit.epoch==epoch && picture->visit.version==version &&
-                  picture->visit.position==position;
+                  picture->visit.position==position && picture->visit.task_revision==revision;
         unsigned limit=same?picture_search_samples(picture):PAL_FIELD_BYTES;
         bool blind=same && !picture->sync.prior && !picture->alternate.prior && !picture_probe(picture) &&
                    !picture->sync.depth && !picture->alternate.depth &&
@@ -477,7 +490,7 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
     if(elapsed<budget) return (int)((budget-elapsed+62499)/62500);
     unsigned slot=(unsigned)(epoch%OBS_FFM1_RECEIPTS);
     if (s->expired[slot]!=epoch+1 && seq==reg[OBS_FFM1_STARTED/4] &&
-        reg[MAP_VERSION/4]==version && reg[MAP_POSITION/4]==position &&
+        reg[MAP_VERSION/4]==version && reg[MAP_POSITION/4]==position && task_revision(reg)==revision &&
         (reg[STATUS/4]&1) && reg[FSB_LIVE/4]==0) {
         write_reg(reg,COMMAND,FIELD_CANCEL);
         s->expired[slot]=epoch+1;
@@ -491,7 +504,7 @@ static int report(const struct field_picture *p,const struct observation *o, con
                   enum preview_result status, size_t bytes, bool send_enabled, double receipt_time)
 {
     struct watch_target task={0};
-    if(o->version==wat->version && o->position<wat->count) task=watch_row(wat,o->position);
+    if(table_matches(wat,o->version,o->task_revision) && o->position<wat->count) task=watch_row(wat,o->position);
     bool known=task.enabled;
     char metadata[FIELD_META];
     double ready=monotonic();
@@ -499,11 +512,11 @@ static int report(const struct field_picture *p,const struct observation *o, con
         "{\"kind\":\"field\",\"version\":%u,\"position\":%u,\"epoch\":%llu,\"started\":%u,"
         "\"outcome\":%u,\"revision\":%llu,\"generation\":%llu,\"target_hz\":%llu,"
         "\"first\":%u,\"end\":%u,\"payload_status\":%u,\"consumed_field_bytes\":%zu,"
-        "\"receipt_arm_s\":%.9f,\"payload_ready_arm_s\":%.9f}",
+        "\"receipt_arm_s\":%.9f,\"payload_ready_arm_s\":%.9f,\"task_revision\":%u,\"weak_sync_marks\":%s}",
         o->version,o->position,(unsigned long long)o->epoch,o->started,o->outcome,
         (unsigned long long)(known?wat->revision:0),
         (unsigned long long)task.generation,(unsigned long long)task.hz,
-        o->first,o->end,(unsigned)status,bytes,receipt_time,ready);
+        o->first,o->end,(unsigned)status,bytes,receipt_time,ready,o->task_revision,soft_marks?"true":"false");
     if(count<0 || (size_t)count>=sizeof metadata) return -1;
     if(receipt_pipe) {
         bool seen=picture_matches(p,o);
@@ -549,7 +562,7 @@ int main(int argc,char **argv)
     const char *problem="allocate history and connect FIELD transport";
     const char *source_failure=NULL;
     ssize_t iio_result=0;
-    uint32_t oldmode=0,oldcode=0,oldtimeout=0,oldrun=0;
+    uint32_t oldmode=0,oldcode=0,oldtimeout=0,oldrun=0,oldsoft=0;
     void *lib=NULL,*context=NULL,*buffer=NULL;
     struct iio_api io={0};
     struct iio_blocks blocks={.count=IIO_BLOCKS};
@@ -593,6 +606,9 @@ int main(int argc,char **argv)
        reg[FSB_ID/4]!=UINT32_C(0x31425346) || reg[SESSION/4] ||
        reg[STATUS/4]&FIELD_ACTIVE || reg[LEVEL/4]&FFM_LEVEL_COUNT) goto done;
     visit_offsets=reg[RFV_ID/4]==UINT32_C(0x31564652);
+    task_supported=reg[TASK_ID/4]==UINT32_C(0x314b5354);
+    const char *soft=getenv("OBS_SYNC_CANDIDATES");
+    soft_marks=task_supported && visit_offsets && (!soft || strcmp(soft,"0"));
 #ifdef OBS_SCAN_STREAM_BENCH
     if(getenv("OBS_FSB1_DMAC_TRACE")) {
         problem="map ADI DMAC read-only for bench diagnostics";
@@ -611,6 +627,11 @@ int main(int argc,char **argv)
     oldmode=reg[0x38/4];oldcode=reg[0x40/4];oldtimeout=reg[0x28c/4];
     oldrun=reg[RUN/4];stream_owned=1;
     write_reg(reg,RUN,0);write_reg(reg,0x38,1);write_reg(reg,0x40,24);
+    if(task_supported) {
+        oldsoft=reg[SYNC_CANDIDATES/4];
+        write_reg(reg,SYNC_CANDIDATES,soft_marks);
+        if(reg[SYNC_CANDIDATES/4]!=(uint32_t)soft_marks) goto done;
+    }
     write_reg(reg,0x28c,(uint32_t)ms*62500);
     problem="arm FSB1 sticky causes";
     write_reg(reg,FSB_DIAG,0);
@@ -721,7 +742,7 @@ int main(int argc,char **argv)
                 obs=get_head(reg);
                 obs.focus_expired=obs.outcome==4 && focus.expired[obs.epoch%OBS_FFM1_RECEIPTS]==obs.epoch+1;
                 receipt_time=monotonic();
-                if(wat.version!=obs.version && load_version(argv[1],obs.version,&wat,watch_bytes)) {
+                if(load_version(argv[1],obs.version,obs.task_revision,&wat,watch_bytes)) {
                     wat=(struct watch_table){0};
                     failed=1;
                 }
@@ -761,6 +782,8 @@ int main(int argc,char **argv)
            egress.fd>=0 && !draining) {
             uint64_t first;
             if(!preview_position(&history,stream_origin(&live.identity),&first) && first<=live.iio_through) {
+                if(live.identity.task_revision)
+                    load_version(argv[1],live.identity.version,live.identity.task_revision,&wat,watch_bytes);
                 picture_begin(&picture,&live.identity,first);
                 picture_target(&picture,&wat);
                 if(live.identity.visit_offsets)
@@ -867,6 +890,7 @@ done:
     if(context) io.context_destroy(context);
     if(stream_owned) {
         write_reg(reg,0x28c,oldtimeout);
+        if(task_supported) write_reg(reg,SYNC_CANDIDATES,oldsoft);
         write_reg(reg,0x40,oldcode);write_reg(reg,0x38,oldmode);
         if(!source_failure) write_reg(reg,RUN,oldrun);
     }

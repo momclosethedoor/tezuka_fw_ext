@@ -212,17 +212,66 @@ pub(super) fn only_field_change(scan:&Value, cmd:&Value)->bool {
 pub(super) struct HotPage {
     clean:Vec<u8>, version:u32, joint:bool,
     staged:Option<(u32,Value,Instant)>,
+    pub(super) tasks:bool, task_rev:u32, next_rev:u32,
     stage_at:u64,
     published_at:u64,
 }
 
 impl HotPage {
-    pub(super) fn new(rows:&[u8],version:u32,joint:bool)->Self {
-        Self {clean:rows.to_vec(),version,joint,staged:None,stage_at:0,published_at:0}
+    pub(super) fn new(rows:&[u8],version:u32,joint:bool,tasks:bool)->Self {
+        Self {clean:rows.to_vec(),version,joint,tasks,task_rev:0,next_rev:1,staged:None,stage_at:0,published_at:0}
     }
-    fn stage(&self,fd:&std::fs::File,dir:&Path,state:&Value,cmd:&Value,
+    // Publish immutable metadata before the guard swaps the descriptor.
+    // Revisions belong to this installed RF map; never reuse an orphan.
+    pub(super) fn publish_tasks(&mut self,fd:&File,regs:&Registers,dir:&Path,
+                                 plan:&Plan)->Result<Value> {
+        let rev=self.next_rev;
+        ensure!(rev<=2047,"TSK1 revisions exhausted, stop and restart scan");
+        self.next_rev+=1;
+        let count=self.clean.len()/32;
+        let mut dto=vec![0u8;16+8*count];
+        for (i,w) in [0x314b5354,rev,count as u32,self.task_rev].into_iter().enumerate(){
+            put(&mut dto,4*i,w);
+        }
+        let mut focus=vec![0u8;count];
+        for i in 0..count {
+            let at=16+8*i;
+            if word(&self.clean,32*i+4)&8!=0 {put(&mut dto,at,word(&self.clean,32*i+12));}
+            let row=32+32*i;
+            if word(&plan.bytes,row)==1 {
+                put(&mut dto,at+4,0x10000000|word(&plan.bytes,row+16));
+            }
+        }
+        for r in plan.summary["assignments"].as_array().unwrap(){
+            focus[r["position"].as_u64().unwrap() as usize]=r["focus_ms"].as_u64().unwrap_or(0) as u8;
+        }
+        let mut wat=plan.bytes.clone();
+        put(&mut wat,8,rev);
+        for (ext,data) in [("focus",focus),("bin",wat)] {
+            use std::io::Write;
+            let file=dir.join(format!("WAT1-task-{rev}.{ext}"));
+            File::create_new(file)?.write_all(&data)?;
+        }
+        let start=Instant::now();
+        loop {
+            let rc=unsafe{libc::ioctl(fd.as_raw_fd(),0x460d as libc::c_ulong,dto.as_ptr())};
+            if rc==0 {break;}
+            let e=std::io::Error::last_os_error();
+            if e.raw_os_error()==Some(libc::EIO) && regs.read(0x3b8)>>10==rev {break;}
+            ensure!(e.raw_os_error()==Some(libc::EAGAIN) && start.elapsed()<Duration::from_millis(5),
+                "TSK1 publish {rev} rejected: {e}");
+            std::thread::yield_now();
+        }
+        ensure!(regs.read(0x3b8)>>10==rev,"TSK1 readback changed");
+        self.task_rev=rev;
+        let mut summary=plan.summary.clone();
+        summary["task_revision"]=json!(rev);
+        summary["version"]=json!(self.version);
+        Ok(summary)
+    }
+    fn stage(&mut self,regs:&Registers,fd:&std::fs::File,dir:&Path,state:&Value,cmd:&Value,
              placement:Option<Placement>)->Result<(u32,Value,Instant)> {
-        let version=self.version+1;
+        let version=if self.tasks {self.version} else {self.version+1};
         ensure!(version<=0x7fff_fffe,"FIELD version exhausted");
         let targets=targets(&cmd["field_targets"])?;
         let mut page=vec![0u8;16+self.clean.len()];
@@ -234,6 +283,10 @@ impl HotPage {
         let rows=plan.summary["assignments"].as_array().unwrap();
         ensure!(targets.iter().all(|t|rows.iter().any(|r|r["target_id"]==t.target_id)),
             "no free FIELD visit for one or more targets");
+        if self.tasks {
+            let summary=self.publish_tasks(fd,regs,dir,&plan)?;
+            return Ok((version,summary,Instant::now()));
+        }
         let mut focus=vec![0u8;self.clean.len()/32];
         for r in rows {focus[r["position"].as_u64().unwrap() as usize]=r["focus_ms"].as_u64().unwrap_or(0) as u8;}
         fs::write(dir.join(format!("WAT1-{version}.focus")),focus)?;
@@ -246,6 +299,11 @@ impl HotPage {
     pub(super) fn poll(&mut self, shared:&super::Shared, fd:&std::fs::File, regs:&Registers,
                        dir:&Path, state:&mut Value)->Result<()> {
         if let Some((version,summary,since))=&mut self.staged {
+            if self.tasks {
+                // Publication is acknowledged by the descriptor. A previously
+                // prefetched visit keeps its revision in the FFM1 receipt.
+                ensure!(regs.read(0x3b8)>>10==self.task_rev,"TSK1 descriptor lost");
+            } else {
             if regs.read(0x22c)!=*version || regs.read(0x228)&16!=0 {
                 ensure!(since.elapsed()<Duration::from_secs(30),"FIELD NEXT did not apply");
                 return Ok(());
@@ -256,11 +314,12 @@ impl HotPage {
             let base=state["spectrum"]["map_epoch"].as_u64().context("missing RF anchor")?;
             ensure!(anchor>base && (anchor-base)%(self.clean.len()/32) as u64==0,
                 "FIELD NEXT not on a full RF wrap");
+            summary["epoch"]=json!(anchor);
+            }
             let mut q=shared.inbox.lock().unwrap();
             let (request,at)=q.next_map_request.take().context("missing FIELD request")?;
             shared.field_pending.store(false,std::sync::atomic::Ordering::Release);
             self.version=*version;
-            summary["epoch"]=json!(anchor);
             // Keep individual A/B history when another target is added.
             if let (Some(old),Some(new))=(q.actual["field_watch"]["assignments"].as_array(),
                 summary["assignments"].as_array_mut()) {
@@ -281,7 +340,7 @@ impl HotPage {
             q.receipt_ns=super::clock_ns();
             q.command_timing=json!({"id":q.applied_id,"received_ns":at.to_string(),
                 "field_stage_ns":self.stage_at.to_string(),"field_published_ns":self.published_at.to_string(),
-                "completed_ns":q.receipt_ns.to_string(),"field_next":true});
+                "completed_ns":q.receipt_ns.to_string(),"field_next":true,"task_revision":self.task_rev});
             q.error=Value::Null;
             self.staged=None;
             shared.field_done.send_replace(());
@@ -293,7 +352,7 @@ impl HotPage {
             (cmd.clone(),q.placement.take())
         };
         self.stage_at=super::clock_ns();
-        match self.stage(fd,dir,state,&cmd,placement) {
+        match self.stage(regs,fd,dir,state,&cmd,placement) {
             Ok(page)=>{self.published_at=super::clock_ns();self.staged=Some(page);},
             Err(error)=>{
                 let mut q=shared.inbox.lock().unwrap();
@@ -311,6 +370,7 @@ impl HotPage {
 // Only count terminal receipts matching this physical assignment. In
 // particular, an empty visit is not a lost network packet.
 fn count_visit(watch:&mut Value, r:Value) {
+    if watch["task_revision"].is_number() && watch["task_revision"]!=r["task_revision"] {return;}
     if watch["version"]!=r["version"] || r["kind"]!="field" {return;}
     let Some(rows)=watch["assignments"].as_array_mut() else{return};
     let Some(row)=rows.iter_mut().find(|a| a["position"]==r["position"] &&

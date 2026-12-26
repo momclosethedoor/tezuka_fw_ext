@@ -12,7 +12,7 @@ struct watch_target {uint64_t hz,generation;uint32_t enabled,nco,code;};
 struct watch_map {uint64_t revision;uint32_t version,count,enabled;struct watch_target target[WATCH_MAX];};
 static inline uint32_t watch_u32(const uint8_t *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
 static inline uint64_t watch_u64(const uint8_t *p){return watch_u32(p)|((uint64_t)watch_u32(p+4)<<32);}
-struct watch_table {const uint8_t *rows;uint64_t revision;uint32_t version,count,enabled;};
+struct watch_table {const uint8_t *rows;uint64_t revision;uint32_t version,count,enabled,task_revision;};
 static inline struct watch_target watch_row(const struct watch_table *t,uint32_t i){
  const uint8_t *p=t->rows+WATCH_RECORD*i;
  return (struct watch_target){.enabled=watch_u32(p),.hz=watch_u64(p+8),

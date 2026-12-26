@@ -526,6 +526,8 @@ done:
  kvfree(page);
  return r;
 }
+#include "obs_task_banks.h"
+
 static int obs_install(void __user *arg,bool extended){
  struct obs_setup *cfg;
  void *fresh[3]={};
@@ -561,6 +563,9 @@ static int obs_install(void __user *arg,bool extended){
   obs_alloc_bytes=stride;
  }
  for(i=0;i<3;i++)memcpy(obs_mem[i],tables+i*stride,stride);
+ /* A fresh installation starts with legacy rows. Staging a successor
+  * during a scan does not change the independent task descriptor. */
+ if(obs_r(OBS_TASK_ID_REG)==OBS_TASK_ID)obs_w(OBS_TASK_DESCRIPTOR,0);
  dma_wmb();kfree(obs_cfg);obs_cfg=cfg;obs_state=0;obs_error=0;kvfree(tables);return 0;
 free_fresh:
  for(i=0;i<3;i++)if(fresh[i])dma_free_coherent(obs_dma_dev,stride,fresh[i],addr[i]);
@@ -625,7 +630,7 @@ static long obs_ioctl(struct file *f,unsigned cmd,unsigned long arg){int r=0,i;u
   words[0]=2;words[1]=READ_ONCE(obs_state);words[2]=READ_ONCE(obs_error);words[3]=atomic_read(&obs_denied);
   for(i=0;i<3;i++)words[4+i]=obs_dma[i];words[7]=obs_alloc_bytes?:4096;words[115]=65535;words[116]=1;
   words[117]=obs_r(OBS_GATE_ID_REG);
-  words[125]=1;words[126]=1;words[127]=OBS_FIELD_NEXT_ID;
+  words[125]=1;words[126]=1;words[127]=obs_r(OBS_TASK_ID_REG)==OBS_TASK_ID?OBS_TASK_ID:OBS_FIELD_NEXT_ID;
   if(words[117]==OBS_GATE_ID)obs_gate_snapshot(words);
   words[8]=obs_r(0x64);words[9]=obs_r(0x1e0);words[114]=1;
   for(i=0;i<18;i++)words[16+i]=obs_r(0x224+4*i);
@@ -676,7 +681,21 @@ static long obs_ioctl(struct file *f,unsigned cmd,unsigned long arg){int r=0,i;u
   WRITE_ONCE(obs_rf_deadline,jiffies+msecs_to_jiffies(OBS_OWNER_LEASE_MS));cmd=0x4602;
  }else if(obs_rf_owner && obs_rf_owner!=f){r=-EBUSY;goto out;}
  else if(cmd==0x4602 && obs_cfg && obs_cfg->tx_rf_on){r=-EPERM;goto out;}
- if(cmd==OBS_FIELD_NEXT){r=obs_field_next(f,(void __user *)arg);goto out;}
+ /* HFN1 and TSK1 share 0x460d. Each handler revalidates the full
+  * copied header before touching the matching hardware. */
+ if(cmd==OBS_FIELD_NEXT){
+  u32 magic;
+  if(get_user(magic,(u32 __user *)arg)){r=-EFAULT;goto out;}
+  if(magic==OBS_FIELD_NEXT_ID){
+   if(obs_r(OBS_TASK_ID_REG)==OBS_TASK_ID && obs_r(OBS_TASK_DESCRIPTOR)){r=-EBUSY;goto out;}
+   r=obs_field_next(f,(void __user *)arg);
+  }else if(magic==OBS_TASK_ID){
+   if(!obs_cfg || (obs_state!=0 && obs_state!=2)){r=-EBUSY;goto out;}
+   if(obs_held && f!=obs_map_file){r=-EPERM;goto out;}
+   r=obs_task_publish((void __user *)arg);
+  }else r=-EINVAL;
+  goto out;
+ }
  if(cmd==0x4601||cmd==0x4608){
   if(obs_held||obs_r(0x1e0)||obs_r(0x228)&7||obs_r(0x64)!=16){r=-EBUSY;goto out;}
   r=obs_install((void __user *)arg,cmd==0x4608);

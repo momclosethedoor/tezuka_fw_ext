@@ -7,7 +7,7 @@
 #include "obs-watch-policy.h"
 enum {FIELD_MAX=337924,FIELD_META=1024};
 struct observation {uint64_t epoch;uint32_t version,position,outcome,started,first,end;
-    bool focus_expired,visit_offsets;uint32_t origin,limit;};
+    bool focus_expired,visit_offsets;uint32_t origin,limit,task_revision;};
 struct field_egress {int unused;};
 static double monotonic(void){return 0;}
 static int field_queue(struct field_egress *q,const char *meta,const uint8_t *raw,size_t size,double now){

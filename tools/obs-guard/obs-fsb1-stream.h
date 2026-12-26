@@ -9,10 +9,21 @@ enum {
     FIELD_EPOCH_LO=0x29c, FIELD_EPOCH_HI=0x2a0, FIELD_FIRST=0x2a8, FIELD_END_BYTE=0x2ac,
     MAP_VERSION=0x22c, MAP_POSITION=0x234, REAL8_BYTES_PER_S=15360000,
     RFV_ID=0x3a0, RFV_ACTIVE=0x3a4, RFV_ORIGIN=0x3a8, RFV_HEAD_ORIGIN=0x3ac,
-    RFV_HEAD_LIMIT=0x3b0, RFV_SEARCH=3, REAL8_SEGMENT_BYTES=4, WATCH_REAL8_CODE=24
+    RFV_HEAD_LIMIT=0x3b0, RFV_SEARCH=3, REAL8_SEGMENT_BYTES=4, WATCH_REAL8_CODE=24,
+    TASK_ID=0x3b4, TASK_STATUS=0x3bc, SYNC_CANDIDATES=0x3c0, SOFT_SEGMENT=64
 };
 /* Set once before the capture thread starts. Older FSB1 images use field-relative frames. */
 static bool visit_offsets;
+static bool task_supported;
+static uint32_t task_revision(volatile uint32_t *reg)
+{
+    return task_supported ? reg[TASK_STATUS/4] & 2047u : 0;
+}
+
+static bool table_matches(const struct watch_table *wat,uint32_t version,uint32_t revision)
+{
+    return wat->rows && wat->task_revision==revision && (revision || wat->version==version);
+}
 
 static uint32_t stream_origin(const struct observation *o)
 {
@@ -48,7 +59,8 @@ struct field_live {
 
 static bool same_visit(const struct observation *a, const struct observation *b)
 {
-    return a->epoch==b->epoch && a->version==b->version && a->position==b->position;
+    return a->epoch==b->epoch && a->version==b->version && a->position==b->position &&
+           a->task_revision==b->task_revision;
 }
 
 static struct field_live sample_live(volatile uint32_t *reg, uint64_t consumed)
@@ -65,6 +77,7 @@ static struct field_live sample_live(volatile uint32_t *reg, uint64_t consumed)
         s.identity.epoch=(hi<<32)|reg[FIELD_EPOCH_LO/4];
         s.identity.version=reg[MAP_VERSION/4];
         s.identity.position=reg[MAP_POSITION/4];
+        s.identity.task_revision=task_revision(reg);
         if(s.phase!=RFV_SEARCH) s.identity.first=reg[FIELD_FIRST/4];
         if(s.phase==2) s.identity.end=reg[FIELD_END_BYTE/4];
     } else s.phase=0;
