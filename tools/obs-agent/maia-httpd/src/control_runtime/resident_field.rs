@@ -60,38 +60,53 @@ pub(super) struct Plan {
 // Use the same nominal 10 MHz viewing window as the watch preview.
 const WATCH_HALF_HZ: u64 = 5_000_000;
 
-fn viewing_margin(row: &Value, hz: u64) -> Option<(u64, u64)> {
-    let segments = row["rf_ranges"].as_array()?;
-    segments.iter().filter_map(|segment| {
-        let left = hz.checked_sub(segment[0].as_u64()?)?;
-        let right = segment[1].as_u64()?.checked_sub(hz)?;
+#[derive(PartialEq)]
+pub(super) struct Visit {
+    index:usize, phase:&'static str, sign:i64, center:i64, ranges:Vec<(u64,u64)>,
+}
+
+// Snapshot only the immutable inputs used by the placement calculation.
+// Compare them again before publishing, including physical indices.
+pub(super) fn visits(positions:&[Value])->Vec<Visit>{
+    positions.iter().enumerate().filter_map(|(index,row)|{
+        if row["rx_available"]!=true || row["transition_only"]==true {return None;}
+        let phase=match row["sweep_phase"].as_str()? {"A"=>"A","B"=>"B",_=>return None};
+        let ranges=row["rf_ranges"].as_array()?.iter().filter_map(|s|Some((s[0].as_u64()?,s[1].as_u64()?))).collect();
+        Some(Visit{index,phase,sign:row["side_sign"].as_i64()?,center:row["rf_center_hz"].as_i64()?,ranges})
+    }).collect()
+}
+
+fn viewing_margin(row: &Visit, hz: u64) -> Option<(u64, u64)> {
+    row.ranges.iter().filter_map(|&(lo,hi)| {
+        let left = hz.checked_sub(lo)?;
+        let right = hi.checked_sub(hz)?;
         Some((left.min(WATCH_HALF_HZ) + right.min(WATCH_HALF_HZ), left.min(right)))
     }).max()
 }
 
 pub(super) struct Placement {
-    positions: Value,
+    positions: Vec<Visit>,
     targets: Vec<Target>,
     choices: Vec<(usize,&'static str,usize,i64)>,
 }
 
 impl Placement {
-    pub(super) fn prepare(positions: Value, targets: Vec<Target>) -> Self {
-        let choices=Self::choose(positions.as_array().map(Vec::as_slice).unwrap_or_default(),&targets);
+    pub(super) fn prepare(positions: Vec<Visit>, targets: Vec<Target>) -> Self {
+        let choices=Self::choose(&positions,&targets);
         Self {positions,targets,choices}
     }
 
-    fn choose(positions: &[Value], targets: &[Target]) -> Vec<(usize,&'static str,usize,i64)> {
+    fn choose(positions: &[Visit], targets: &[Target]) -> Vec<(usize,&'static str,usize,i64)> {
         let mut choices=Vec::with_capacity(targets.len()*2);
         let mut occupied = BTreeSet::new();
         for (i,target) in targets.iter().enumerate() {
             let hz = target.lo_hz + (target.hi_hz - target.lo_hz)/2;
             for phase in ["A", "B"] {
-                let Some((_, _, _, index, offset)) = positions.iter().enumerate().filter_map(|(index, row)| {
-                    if row["rx_available"]!=true || row["transition_only"]==true || row["sweep_phase"]!=phase
-                        || occupied.contains(&index) { return None; }
+                let Some((_, _, _, index, offset)) = positions.iter().filter_map(|row| {
+                    let index=row.index;
+                    if row.phase!=phase || occupied.contains(&index) { return None; }
                     let (covered, clearance) = viewing_margin(row, hz)?;
-                    let offset = row["side_sign"].as_i64()? * (hz as i64-row["rf_center_hz"].as_i64()?);
+                    let offset = row.sign * (hz as i64-row.center);
                     Some((Reverse(covered), Reverse(clearance), offset.unsigned_abs(), index, offset))
                 }).min() else { continue; };
                 occupied.insert(index);
@@ -105,9 +120,13 @@ impl Placement {
 impl Plan {
     pub(super) fn compile(rows: &mut [u8], desc: &Value, targets: &[Target], revision: u64,
         joint_rows: bool, staged: Option<Placement>) -> Result<Self> {
+        let version = desc["version"].as_u64().ok_or_else(|| anyhow!("FIELD map version"))?;
+        Self::compile_page(rows,desc,targets,revision,joint_rows,staged,version)
+    }
+    fn compile_page(rows: &mut [u8], desc: &Value, targets: &[Target], revision: u64,
+        joint_rows: bool, staged: Option<Placement>, version:u64) -> Result<Self> {
         let positions = desc["positions"].as_array().ok_or_else(|| anyhow!("FIELD positions missing"))?;
         ensure!(rows.len() == 32 * positions.len() && (1..=65535).contains(&positions.len()), "FIELD map length");
-        let version = desc["version"].as_u64().ok_or_else(|| anyhow!("FIELD map version"))?;
         ensure!((1..=u32::MAX as u64).contains(&version), "FIELD map version bounds");
         let mut table = vec![0; 32 + rows.len()];
         for (offset, value) in [(0,0x31544157),(4,1),(8,version as u32),(12,positions.len() as u32),
@@ -117,9 +136,10 @@ impl Plan {
         put_hz(&mut table, 16, revision);
         for index in 0..positions.len() { put(&mut table, 32+index*32+4, index as u32); }
         let mut assignments = Vec::with_capacity(targets.len()*2);
-        let prepared=staged.filter(|p|p.positions==desc["positions"] && p.targets.as_slice()==targets);
+        let layout=if targets.is_empty(){Vec::new()}else{visits(positions)};
+        let prepared=staged.filter(|p|p.positions==layout && p.targets.as_slice()==targets);
         let reused=prepared.is_some();
-        let choices=prepared.map(|p|p.choices).unwrap_or_else(||Placement::choose(positions,targets));
+        let choices=prepared.map(|p|p.choices).unwrap_or_else(||Placement::choose(&layout,targets));
         for (i,phase,index,offset) in choices {
             let target=&targets[i];
             let hz = target.lo_hz + (target.hi_hz - target.lo_hz)/2;
@@ -193,14 +213,12 @@ impl HotPage {
         let version=self.version+1;
         ensure!(version<=0x7fff_fffe,"FIELD version exhausted");
         let targets=targets(&cmd["field_targets"])?;
-        let mut desc=state["spectrum"].clone();
-        desc["version"]=json!(version);
         let mut page=vec![0u8;16+self.clean.len()];
         for (i,w) in [0x314e4648,self.version,version,(self.clean.len()/32) as u32].into_iter().enumerate(){
             put(&mut page,i*4,w);
         }
         page[16..].copy_from_slice(&self.clean);
-        let plan=Plan::compile(&mut page[16..],&desc,&targets,super::clock_ns(),self.joint,placement)?;
+        let plan=Plan::compile_page(&mut page[16..],&state["spectrum"],&targets,super::clock_ns(),self.joint,placement,version.into())?;
         let rows=plan.summary["assignments"].as_array().unwrap();
         ensure!(targets.iter().all(|t|rows.iter().any(|r|r["target_id"]==t.target_id)),
             "no free FIELD visit for one or more targets");

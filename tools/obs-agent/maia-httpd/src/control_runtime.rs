@@ -684,7 +684,8 @@ async fn submit(
         let rows={
             let q=shared.inbox.lock().unwrap();
             (q.actual["running"]==true && q.actual["mode"]=="scan" && q.next.is_none()
-                && q.pending.is_none()).then(||q.actual["spectrum"]["positions"].clone())
+                && q.pending.is_none()).then(||resident_field::visits(
+                    q.actual["spectrum"]["positions"].as_array().map(Vec::as_slice).unwrap_or_default()))
         };
         rows.map(|r|resident_field::Placement::prepare(r,targets))
     } else {None};
