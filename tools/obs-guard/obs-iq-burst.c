@@ -1,4 +1,4 @@
-/* OBN5 RFV1. Stopped direct RX or passive tap of a guarded sweep. No RF, TX or map writes. */
+/* OBN5 RFV1. Stopped direct RX or passive tap of a guarded sweep. Only the stopped RX may be tuned, under both radio locks. */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <string.h>
 #define PHY "/sys/bus/iio/devices/iio:device0/"
 #define SYS "/sys/devices/soc0/maia-sdr-recording/"
 #define CHECK(ok,msg) do { if(!(ok)){fprintf(stderr,"%s\n",msg);return 1;} }while(0)
@@ -21,6 +22,17 @@ static uint64_t num(const char *p){
     uint64_t v=strtoull(b,&end,0);
     if(end==b || (*end && *end!='\n')) exit(2);
     return v;
+}
+#define RX_LO PHY "out_altvoltage0_RX_LO_frequency"
+static uint64_t restore_hz;
+static int tune_rx(uint64_t hz){
+    FILE *f=fopen(RX_LO,"w");
+    if(!f) return 0;
+    int ok=fprintf(f,"%" PRIu64 "\n",hz)>0;
+    return fclose(f)==0 && ok;
+}
+static void restore_rx(void){
+    if(restore_hz && !tune_rx(restore_hz)) perror("restore RX");
 }
 static uint64_t tick(void){
     struct timespec t;
@@ -43,7 +55,8 @@ static uint64_t epoch(volatile uint32_t *r){
     return ((uint64_t)hi<<32)|lo;
 }
 int main(int argc,char **argv){
-    CHECK(argc==3||argc==4,"usage: iq-burst ms bits [active RF map version]");
+    int tuned=argc==5 && strcmp(argv[3],"rx")==0;
+    CHECK(argc==3||argc==4||tuned,"usage: iq-burst ms bits [active RF map version | rx Hz]");
     int ms=atoi(argv[1]),bits=atoi(argv[2]);
     uint32_t version=argc==4?strtoul(argv[3],NULL,10):0;
     CHECK(argc==3||version,"invalid version");
@@ -72,13 +85,23 @@ int main(int argc,char **argv){
     #define R(x) r[(x)/4]
     if(!ms) fprintf(stderr,"OBN=%08x rev=%u state=%x video=%x spectrum=%x recorder=%x mode=%x LO=%"PRIu64" bw=%"PRIu64"\n",
         R(0x50),R(0xe4),R(0x1e0),R(0x284),R(0x20),R(0x10),R(0x34c),lo,bw);
-    CHECK(R(0x50)==0x354e424f && (R(0xe4)==1 || R(0xe4)==2) && (version?(R(0x1e0)==3 && R(0x22c)==version):(R(0x1e0)==0 && R(0x284)==0)) && !(R(0x20)&1) && !(R(0x34c)&1),"expected raw12 OBN5 idle");
+    CHECK(R(0x50)==0x354e424f && (R(0xe4)==1 || R(0xe4)==2) && (version?(R(0x1e0)==3 && R(0x22c)==version && R(0x284)==0 &&
+          num("/sys/bus/iio/devices/iio:device1/buffer/enable")==0):(R(0x1e0)==0 && R(0x284)==0)) && !(R(0x20)&1) && !(R(0x34c)&1),"expected raw12 OBN5 idle");
     if(!ms)return 0;
     int rec=open("/dev/maia-sdr-recording",O_RDONLY);
     CHECK(rec>=0,"recording device");
     signal(SIGHUP,SIG_IGN);
     uint32_t old=R(0x10)&12,mode=bits==8?8:bits==12?4:0;
     (void)R(0xc);
+    if(tuned){
+        uint64_t hz=strtoull(argv[4],NULL,10);
+        CHECK(hz>=70000000 && hz<=6000000000ULL && lo && atexit(restore_rx)==0,"RX bounds");
+        restore_hz=lo;
+        CHECK(tune_rx(hz),"RX tune");
+        lo=num(RX_LO);
+        CHECK(lo+10>=hz && lo<=hz+10,"RX tune readback");
+        usleep(2000);
+    }
     R(0x10)=mode; __sync_synchronize();
     uint64_t start=tick(),e0=epoch(r);
     R(0x10)=mode|1; __sync_synchronize();
@@ -101,6 +124,12 @@ int main(int argc,char **argv){
     size_t n=end-base;
     n-=n%(bits/4); /* Pack12 may finish midway through an IQ pair. */
     CHECK(n>=(size_t)ms*61440*(bits/4)*95/100,"short capture");
+    if(tuned){
+        CHECK(tune_rx(restore_hz),"restore RX");
+        uint64_t restored=num(RX_LO);
+        CHECK(restored+10>=restore_hz && restored<=restore_hz+10,"restore RX readback");
+        restore_hz=0;
+    }
     if(!version){close(obs);close(radio);}
     void *data=mmap(NULL,(n+4095)&~4095u,PROT_READ,MAP_SHARED,rec,0);
     CHECK(data!=MAP_FAILED,"recording mmap");

@@ -381,6 +381,12 @@ fn validate(v: &Value) -> Result<()> {
         ensure!(v["op"] == "scan" && v["planner_version"] == 2, "field_targets requires v2 scan");
         resident_field::targets(&v["field_targets"])?;
     }
+    if v.get("iq_only").is_some() {
+        ensure!(v["iq_only"]==true && v["op"]=="scan" && v["run"]==true
+            && v["planner_version"]==2 && v.get("roi").is_none() && v.get("loop").is_none()
+            && v.get("next_ranges").is_none() && resident_field::targets(&v["field_targets"])?.is_empty(),
+            "IQ mode requires a standalone full V2 sweep without FIELD tasks");
+    }
     check_spectrum_settings(v,true)?;
     match v["op"].as_str() {
         Some("scan_ranges") => {
@@ -645,10 +651,19 @@ async fn iq_burst(State(shared): State<Arc<Shared>>,Json(req):Json<Value>)
         }
         match req["mode"].as_str() {
             Some("sweep") if q.actual["running"]==true && q.actual["mode"]=="scan"
-                && q.actual["map_version"]==req["map_version"] && q.actual["scan"].get("roi").is_none() => {
+                && q.actual["map_version"]==req["map_version"] && q.actual["scan"].get("roi").is_none()
+                && q.actual["scan"]["iq_only"]==true && q.actual["hot_field"]==false
+                && q.actual["field_watch"]["assignments"].as_array().is_some_and(|a| a.is_empty())
+                && !shared.field_pending.load(Ordering::Acquire) => {
                 cmd.arg(q.actual["map_version"].as_u64().ok_or(StatusCode::CONFLICT)?.to_string());
             },
-            Some("band") if q.actual["running"]==false && q.actual["tx"]["on"]==false => (),
+            Some("band") if q.actual["running"]==false && q.actual["tx"]["on"]==false => {
+                if let Some(center)=req.get("center_hz") {
+                    let hz=center.as_u64().filter(|v|(70_000_000..=6_000_000_000).contains(v))
+                        .ok_or(StatusCode::BAD_REQUEST)?;
+                    cmd.arg("rx").arg(hz.to_string());
+                }
+            },
             _=>return Err(StatusCode::CONFLICT),
         }
         if IQ_STREAM.swap(true,Ordering::AcqRel) {return Err(StatusCode::CONFLICT);}
@@ -754,6 +769,10 @@ async fn submit(
         rows.map(|r|resident_field::Placement::prepare(r,targets))
     } else {None};
     let mut q = shared.inbox.lock().unwrap();
+    // A burst can start while validating the request. Recheck under the same lock.
+    if crate::system_reader::IQ_STREAM.load(Ordering::Acquire) {
+        return (StatusCode::CONFLICT,Json(json!({"error":"IQ recording in progress"})));
+    }
     if cmd["op"]!="roi" && let Err(error)=check_spectrum_settings(&cmd,q.capabilities["spectrum_abi"]=="OBN5") {
         return (StatusCode::BAD_REQUEST,Json(json!({"error":error.to_string()})));
     }
@@ -916,6 +935,7 @@ async fn submit(
         return (StatusCode::CONFLICT, Json(json!({"id":id,"error":reason})));
     }
     let defer = cmd["op"]=="scan" && cmd["run"]==true && q.actual["mode"]=="scan"
+        && cmd["iq_only"]!=true && q.actual["scan"]["iq_only"]!=true
         && q.actual["running"]==true && q.actual["spectrum"]["sweep_wire_version"]==2
         && q.actual["prepared_next_version"].is_null() && q.actual["alternative"].is_null()
         && !shared.switch.load(Ordering::Acquire);
@@ -2632,13 +2652,17 @@ fn worker(
                         next_spectrum = Some(second);
                     }
                 }
+                let iq_only=a["scan"]["iq_only"]==true;
                 let hot=mode=="scan" && next_spectrum.is_none() && sweep.is_some()
                     && a["alternative"].is_null() && a["scan"]["planner_version"]==2
                     && c.resident_field.is_some() && c.field_preview.is_none()
                     && regs.read(0x350)==0x314d4646 && matches!(guard_cmd(&guard_fd,0x4605)?[127],0x314e4648|0x314b5354);
                 let tasks=hot && regs.read(0x3b4)==0x314b5354 && guard_cmd(&guard_fd,0x4605)?[127]==0x314b5354
                     && std::env::var_os("OBS_LEGACY_FIELD").is_none();
-                a["hot_field"]=json!(hot);
+                // Publish a fresh, empty TSK1 bank even for IQ. Do not start
+                // the resident IIO reader until the ordinary scan returns.
+                ensure!(!iq_only || (tasks && targets.is_empty()),"IQ sweep requires empty TSK1");
+                a["hot_field"]=json!(hot && !iq_only);
                 if !targets.is_empty() || hot {
                     ensure!(c.resident_field.is_some() && regs.read(0x350)==0x314d4646
                         && a["spectrum"]["sweep_wire_version"]==2,
@@ -2780,7 +2804,7 @@ fn worker(
                     json!({"executor":s[9]&4!=0,"powerdown":s[112],"attenuation_mdb":s[113],
                         "readback_scope":"take","per_visit":managed_tx});
             }
-            if let Some(directory)=field_directory.as_ref() {
+            if let Some(directory)=field_directory.as_ref().filter(|_| actual.borrow()["scan"]["iq_only"]!=true) {
                 let mut renewed=Instant::now();
                 let session=resident_field::Session::start(c.resident_field.as_ref().unwrap(),
                     directory,c.field_video.unwrap_or(c.video),&regs,&targets,field_page.is_some(),
@@ -3636,6 +3660,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["lo_banks"] = json!(c.fastlock_defaults.is_some());
     capabilities["field_point_focus"] = json!(c.resident_field.is_some());
     capabilities["iq_burst"]=json!([8,12]);
+    capabilities["iq_exclusive"]=capabilities["task_map"].clone();
     capabilities["field_profiles"]=json!(["full","color","luma"]);
     capabilities["weak_sync_marks"]=json!(regs.read(0x3b4)==0x314b5354);
     capabilities["field_target_limit"] = json!(resident_field::TARGET_LIMIT);
