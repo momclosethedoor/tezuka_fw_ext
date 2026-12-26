@@ -73,7 +73,7 @@ pub(super) fn visits(positions:&[Value])->Vec<Visit>{
     positions.iter().enumerate().filter_map(|(index,row)|{
         if row["rx_available"]!=true || row["transition_only"]==true {return None;}
         let phase=match row["sweep_phase"].as_str()? {"A"=>"A","B"=>"B",_=>return None};
-        let ranges=row["rf_ranges"].as_array()?.iter().filter_map(|s|Some((s[0].as_u64()?,s[1].as_u64()?))).collect();
+        let ranges=row.get("field_rf_ranges").unwrap_or(&row["rf_ranges"]).as_array()?.iter().filter_map(|s|Some((s[0].as_u64()?,s[1].as_u64()?))).collect();
         Some(Visit{index,phase,sign:row["side_sign"].as_i64()?,center:row["rf_center_hz"].as_i64()?,ranges})
     }).collect()
 }

@@ -18,6 +18,7 @@ struct target_tracking {
     uint16_t last_rotation;
     double phase,tip,blank;
     float profile[PROFILE_ROWS];
+    int16_t lines[288]; /* sums over the same 256 samples as the coarse profile */
 };
 struct field_picture {
     struct observation visit;
@@ -26,7 +27,8 @@ struct field_picture {
     struct target_tracking tracks[TRACK_SLOTS], *track;
     struct row_tracking *lane;
     unsigned rotation, saved_size, profile_through;
-    bool selected_ntsc, matched, profile_only;
+    bool selected_ntsc, matched, profile_only, fine_v;
+    int fine_delta;
     uint64_t first;
     bool active, marker_checked, saved;
     uint8_t bytes[FIELD_MAX];
@@ -56,6 +58,7 @@ static void picture_begin(struct field_picture *p,const struct observation *o,ui
     p->track=NULL;
     p->lane=NULL; p->selected_ntsc=false;
     p->matched=false;
+    p->fine_delta=0;
     p->rotation=0;
     p->saved_size=0;
     p->profile_through=0;
@@ -176,14 +179,17 @@ static bool picture_empty_probe(const struct field_picture *p)
 /* A retune breaks the sample clock. Reacquire vertical displacement from
  * the current luminance profile rather than advancing old DMA offsets. */
 static void line_profile(const struct field_picture *p,double edge,double period,
-                         unsigned rows,float profile[PROFILE_ROWS])
+                         unsigned rows,float profile[PROFILE_ROWS],int16_t *lines)
 {
     for(unsigned i=0;i<PROFILE_ROWS;i++) {
         unsigned begin=i*rows/PROFILE_ROWS,end=(i+1)*rows/PROFILE_ROWS;
         int sum=0;
         for(unsigned row=begin;row<end;row++) {
             unsigned x=(unsigned)(edge+row*period);
-            for(unsigned k=0;k<256;k++) sum+=(int8_t)p->bytes[x+170+3*k];
+            int line=0;
+            for(unsigned k=0;k<256;k++) line+=(int8_t)p->bytes[x+170+3*k];
+            if(lines) lines[row]=(int16_t)line;
+            sum+=line;
         }
         profile[i]=(float)sum/(256*(end-begin));
     }
@@ -228,6 +234,39 @@ static int profile_shift(const float *old,const float *now,unsigned last)
     return (int)best;
 }
 
+/* Only refine a displacement already accepted by profile_shift. Neither
+ * missing contrast nor an ambiguous best line may reject a field. */
+static unsigned fine_rotation(struct field_picture *p,const int16_t *lines,
+                              unsigned rows,unsigned coarse)
+{
+    if(!p->fine_v) return coarse;
+    const int16_t *reference=p->track->lines;
+    double x=0,y=0,xx=0,yy=0;
+    for(unsigned i=0;i<rows;i++){
+        double a=reference[i],b=lines[i];
+        x+=a; y+=b; xx+=a*a; yy+=b*b;
+    }
+    double vx=xx-x*x/rows,vy=yy-y*y/rows;
+    if(vx<=0 || vy<=0) return coarse;
+    double scale=1/sqrt(vx*vy),best=-2,next=-2;
+    int delta=0, radius=(int)(rows/PROFILE_ROWS)/2;
+    for(int k=-radius;k<=radius;k++){
+        unsigned j=(unsigned)((int)(coarse+rows)+k)%rows;
+        double xy=0;
+        for(unsigned i=0;i<rows;i++){
+            xy+=(double)reference[i]*lines[j];
+            if(++j==rows) j=0;
+        }
+        double score=(xy-x*y/rows)*scale;
+        if(score>best){ next=best; best=score; delta=k; }
+        else if(score>next) next=score;
+    }
+    /* Preserve the coarse result on repeated stripes or a near tie. */
+    if(best<.80 || best-next<.01) return coarse;
+    p->fine_delta=delta;
+    return (unsigned)((int)(coarse+rows)+delta)%rows;
+}
+
 static double picture_edge(const struct visit_pal *s,unsigned offset)
 {
     double phase=s->phase-offset,period=visit_line(s);
@@ -261,12 +300,13 @@ static void picture_from_history(struct field_picture *p,const struct preview_hi
     /* Row luminance identifies vertical displacement. It cannot resolve
      * quarter-line horizontal aliases. Use the independent H tracker. */
     float current[PROFILE_ROWS];
-    line_profile(p,picture_edge(s,offset),visit_line(s),rows,current);
+    int16_t lines[288];
+    line_profile(p,picture_edge(s,offset),visit_line(s),rows,current,p->fine_v?lines:NULL);
     int rotation=profile_shift(t->profile,current,t->last_rotation*PROFILE_ROWS/rows);
     if(rotation<0) return;
     s->offset=offset;
     s->tip=t->tip; s->blank=t->blank; s->depth=0; s->anchored=false;
-    p->rotation=(unsigned)rotation*rows/PROFILE_ROWS;
+    p->rotation=fine_rotation(p,lines,rows,(unsigned)rotation*rows/PROFILE_ROWS);
     p->matched=true; p->profile_only=true;
     p->selected_ntsc=t->ntsc; p->saved_size=size; p->saved=true;
 }
@@ -357,17 +397,19 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
         float current[PROFILE_ROWS];
         if(p->track && !p->profile_only) {
             struct target_tracking *t=p->track;
-            if(!partial_v || s->anchored) line_profile(p,edge,period,rows,current);
+            int16_t lines[288];
+            if(!partial_v || s->anchored) line_profile(p,edge,period,rows,current,p->fine_v?lines:NULL);
             if(!s->anchored && !partial_v && t->learned && t->ntsc==s->ntsc) {
                 p->rotation=t->last_rotation;
                 int shift=profile_shift(t->profile,current,t->last_rotation*PROFILE_ROWS/rows);
                 if(shift>=0) {
-                    p->rotation=(unsigned)shift*rows/PROFILE_ROWS;
+                    p->rotation=fine_rotation(p,lines,rows,(unsigned)shift*rows/PROFILE_ROWS);
                     p->matched=true;
                 }
             }
             if(s->anchored || ((!t->learned || t->ntsc!=s->ntsc) && !partial_v)) {
                 memcpy(t->profile,current,sizeof current);
+                if(p->fine_v) memcpy(t->lines,lines,rows*sizeof(*lines));
                 t->learned=true; t->ntsc=s->ntsc;
             }
             t->epoch=o->epoch; t->misses=0;
@@ -408,7 +450,7 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
                 picture_target(p,wat);
                 if(p->track) {
                     if(r.vertical || !p->track->learned || p->track->ntsc) {
-                        line_profile(p,r.edge,r.period,288,p->track->profile);
+                        line_profile(p,r.edge,r.period,288,p->track->profile,p->fine_v?p->track->lines:NULL);
                         p->track->last_rotation=0;
                     }
                     p->track->learned=true; p->track->ntsc=false;

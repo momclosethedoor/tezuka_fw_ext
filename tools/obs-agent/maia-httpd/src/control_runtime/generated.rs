@@ -688,6 +688,10 @@ pub(super) fn encode(
         }
         if working_grid {
             row["rf_ranges"] = json!(useful);
+            if let Some((_,bounds)) = v.grid.filter(|_| !v.transition_only && !timing_only) {
+                let field = grid_bench::field_ranges(bounds, center, offset, side, tone, v.recipe_if_range);
+                if field != useful { row["field_rf_ranges"] = json!(field); }
+            }
             row["useful_if_ranges_hz"] = json!(useful.iter().map(|&[l,h]| {
                 let mut edges = [side*(l as i64-offset),side*(h as i64-offset)];
                 edges.sort_unstable();

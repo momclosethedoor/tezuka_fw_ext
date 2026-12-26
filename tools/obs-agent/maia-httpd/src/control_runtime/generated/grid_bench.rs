@@ -201,17 +201,29 @@ pub(super) fn lobes(bounds: [u64;2], center: i64, offset: i64, side: i64, tone: 
 
 pub(super) fn lobes_in_if(bounds: [u64;2], center: i64, offset: i64, side: i64, tone: Option<i64>,
                          limits: Option<[i64;2]>) -> Vec<[u64;2]> {
-    let [lo,hi] = bounds.map(|f| f as i64);
-    let extent = 27_000_000;
     let dc = mixer_math::DC_CLEARANCE;
-    let spans = [[center-extent,center-dc],[center+dc,center+extent]];
+    clip_passband(bounds, offset, side, tone, limits,
+        &[[center-27_000_000,center-dc],[center+dc,center+27_000_000]])
+}
+
+// FIELD taps the DDC before the FFT mask. Clip against the same physical
+// path and requested band, including TX vetoes, without the display DC cut.
+pub(super) fn field_ranges(bounds:[u64;2], center:i64, offset:i64, side:i64,
+                           tone:Option<i64>, limits:Option<[i64;2]>) -> Vec<[u64;2]> {
+    clip_passband(bounds, offset, side, tone, limits,
+        &[[center-27_000_000,center+27_000_000]])
+}
+
+fn clip_passband(bounds:[u64;2], offset:i64, side:i64, tone:Option<i64>,
+                 limits:Option<[i64;2]>, spans:&[[i64;2]]) -> Vec<[u64;2]> {
+    let [lo,hi] = bounds.map(|f| f as i64);
     let [if_lo,if_hi] = limits.unwrap_or([70_000_000,6_000_000_000]);
     let mut passbands = vec![[if_lo,if_hi]];
     if let Some(tx) = tone {
         passbands = vec![[if_lo,if_hi.min(tx-35_520_000-1)],[if_lo.max(tx+35_520_000+1),if_hi]];
     }
     let mut clean = Vec::new();
-    for [a,b] in spans {
+    for &[a,b] in spans {
         for &[x,y] in &passbands {
             if x >= y {continue;}
             let mut usable = [offset+side*x,offset+side*y];
@@ -252,4 +264,16 @@ pub(super) fn validate_cover(desc: &Value) -> Result<()> {
     let gaps = uncovered(desc)?;
     ensure!(gaps.is_empty(), "uncovered RF {gaps:?} after calibration");
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn field_crosses_only_the_fft_notch() {
+    let band=[80_000_000,125_000_000];
+    let center=100_000_000;
+    assert_eq!(lobes_in_if(band,center,0,1,None,None).len(),2);
+    assert_eq!(field_ranges(band,center,0,1,None,None),vec![band]);
+    assert!(field_ranges(band,center,0,1,Some(center),None).is_empty());
+    assert_eq!(field_ranges(band,center,200_000_000,-1,None,Some([90_000_000,105_000_000])),
+               vec![[95_000_000,110_000_000]]);
 }

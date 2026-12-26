@@ -45,5 +45,20 @@ int main(void)
         picture_result(&p,i%2?0:306500);
     }
     assert(p.track->learned && p.track->row[0].misses==0 && p.track->row[1].misses==64);
+    p.track=&p.tracks[0];
+    for(unsigned rows=240;rows<=288;rows+=48) {
+        int16_t lines[288]={0};
+        for(unsigned i=0;i<rows;i++) p.track->lines[i]=(int16_t)((i*173u*i+79*i)%8191);
+        for(int d=-2;d<=2;d++) {
+            for(unsigned i=0;i<rows;i++) lines[(i+rows+d)%rows]=p.track->lines[i];
+            p.fine_v=false;
+            assert(fine_rotation(&p,lines,rows,0)==0);
+            p.fine_v=true;
+            assert(fine_rotation(&p,lines,rows,0)==(rows+d)%rows);
+        }
+        memset(lines,0,sizeof lines);
+        assert(fine_rotation(&p,lines,rows,12)==12);
+    }
+    puts("Fine V off/on, signed wrap and flat fallback passed");
     puts("A/B independent probe schedule, preserved budget and one-sided loss passed");
 }

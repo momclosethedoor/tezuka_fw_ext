@@ -511,7 +511,7 @@ static int report(const struct field_picture *p,const struct observation *o, con
         int n=snprintf(metadata+count-1,sizeof metadata-count+1,
             ",\"focus_expired\":%u,\"bad_marker\":%u,\"rows\":[%u,%u],\"depth\":[%u,%u],"
             "\"hint\":[%u,%u],\"marks\":[%u,%u],\"anchored\":%u,\"profile\":%u,\"drops\":%u,"
-            "\"probe_depth\":%u,\"row_misses\":%u,\"fit_samples\":%.5f}\n",
+            "\"probe_depth\":%u,\"row_misses\":%u,\"fit_samples\":%.5f,\"fine_v\":%u,\"fine_delta\":%d}\n",
             (unsigned)o->focus_expired,(unsigned)(seen && p->sync.rejected),
             seen?p->sync.rows:0, seen?p->alternate.rows:0,
             seen?p->sync.depth:0, seen?p->alternate.depth:0,
@@ -519,7 +519,8 @@ static int report(const struct field_picture *p,const struct observation *o, con
             seen?p->sync.mark_run:0, seen?p->alternate.mark_run:0,
             (unsigned)(seen && s->anchored),(unsigned)(seen && p->profile_only),receipt_drops,
             seen && !p->sync.prior && !p->alternate.prior ? picture_probe(p):0,
-            seen && p->lane?p->lane->misses:0, seen && o->outcome!=1?s->fitted_period:0.0);
+            seen && p->lane?p->lane->misses:0, seen && o->outcome!=1?s->fitted_period:0.0,
+            (unsigned)p->fine_v,seen?p->fine_delta:0);
         if(n<=0 || (size_t)n>=sizeof metadata-count+1 ||
            write(STDOUT_FILENO,metadata,(size_t)(count-1+n))!=(ssize_t)(count-1+n)) ++receipt_drops;
         return !known;
@@ -655,6 +656,8 @@ int main(int argc,char **argv)
     struct observation obs={0};
     struct field_live live={0};
     struct field_picture picture={0};
+    const char *fine=getenv("OBS_FIELD_FINE_V");
+    picture.fine_v=fine ? strcmp(fine,"1")==0 : access("/run/zefir/field-fine-v",F_OK)==0;
     uint64_t first64=0,end64=0;
     uint64_t last_terminal=0, skipped=0, picture_bytes=0;
     double last_refill=0, refill_gap=0, max_refill_gap=0;
