@@ -44,6 +44,16 @@ int main(void)
 {
     for(unsigned ntsc=0;ntsc<2;ntsc++) {
         struct visit_pal s={.ntsc=ntsc,.prior=true,.prior_tip=-30,.prior_blank=0};
+        /* Only a coherent drift may alter period. Include phase wrap. */
+        for(int direction=-1;direction<=1;direction++) {
+            struct visit_pal h={.ntsc=ntsc};
+            double nominal=visit_line(&h);
+            for(int j=0;j<9;j++) vote(&h,(unsigned)(128+direction*(j/4))%128);
+            h.ready=true;
+            visit_fit_raster(&h);
+            double diff=visit_line(&h)-nominal;
+            assert(direction ? diff*direction>.04 && diff*direction<.071 : diff==0);
+        }
         check_broad_train(s,1);
         check_broad_train(s,-1);
         vote(&s,40);

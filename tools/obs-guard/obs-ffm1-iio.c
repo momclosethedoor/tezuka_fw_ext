@@ -464,8 +464,7 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
         bool same=picture->active && picture->visit.epoch==epoch && picture->visit.version==version &&
                   picture->visit.position==position;
         unsigned limit=same?picture_search_samples(picture):PAL_FIELD_BYTES;
-        bool blind=same && !(picture->track && (picture->track->learned ||
-                    (picture->track->misses && picture->track->misses%4==0))) &&
+        bool blind=same && !picture->sync.prior && !picture->alternate.prior && !picture_probe(picture) &&
                    !picture->sync.depth && !picture->alternate.depth &&
                    !picture->sync.hint_depth && !picture->alternate.hint_depth &&
                    picture->sync.mark_run<8 && picture->alternate.mark_run<8;
@@ -511,13 +510,16 @@ static int report(const struct field_picture *p,const struct observation *o, con
         const struct visit_pal *s=p->selected_ntsc?&p->alternate:&p->sync;
         int n=snprintf(metadata+count-1,sizeof metadata-count+1,
             ",\"focus_expired\":%u,\"bad_marker\":%u,\"rows\":[%u,%u],\"depth\":[%u,%u],"
-            "\"hint\":[%u,%u],\"marks\":[%u,%u],\"anchored\":%u,\"profile\":%u,\"drops\":%u}\n",
+            "\"hint\":[%u,%u],\"marks\":[%u,%u],\"anchored\":%u,\"profile\":%u,\"drops\":%u,"
+            "\"probe_depth\":%u,\"row_misses\":%u,\"fit_samples\":%.5f}\n",
             (unsigned)o->focus_expired,(unsigned)(seen && p->sync.rejected),
             seen?p->sync.rows:0, seen?p->alternate.rows:0,
             seen?p->sync.depth:0, seen?p->alternate.depth:0,
             seen?p->sync.hint_depth:0, seen?p->alternate.hint_depth:0,
             seen?p->sync.mark_run:0, seen?p->alternate.mark_run:0,
-            (unsigned)(seen && s->anchored),(unsigned)(seen && p->profile_only),receipt_drops);
+            (unsigned)(seen && s->anchored),(unsigned)(seen && p->profile_only),receipt_drops,
+            seen && !p->sync.prior && !p->alternate.prior ? picture_probe(p):0,
+            seen && p->lane?p->lane->misses:0, seen && o->outcome!=1?s->fitted_period:0.0);
         if(n<=0 || (size_t)n>=sizeof metadata-count+1 ||
            write(STDOUT_FILENO,metadata,(size_t)(count-1+n))!=(ssize_t)(count-1+n)) ++receipt_drops;
         return !known;
@@ -743,12 +745,12 @@ int main(int argc,char **argv)
             }
             if(send_enabled && !extent) ++skipped;
             picture_bytes+=extent;
-            if(picture_matches(&picture,&obs)) {
-                if(terminal_status==PREVIEW_READY) picture_result(&picture,extent);
-            }
             if(report(&picture,&obs,&wat,terminal_status,extent,send_enabled,receipt_time) ||
                terminal_status!=PREVIEW_READY) failed=1;
-            if(picture_matches(&picture,&obs)) picture.active=false;
+            if(picture_matches(&picture,&obs)) {
+                if(terminal_status==PREVIEW_READY) picture_result(&picture,extent);
+                picture.active=false;
+            }
             last_terminal=obs.epoch;
             pending=0;
         }

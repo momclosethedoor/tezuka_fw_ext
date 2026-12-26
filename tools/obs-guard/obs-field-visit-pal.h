@@ -14,11 +14,17 @@ struct pal_projection {
     int sum[PAL_BINS], count[PAL_BINS];
     double squares, previous;
     int polarity;
+    unsigned first_row,votes;
+    double sum_y,sum_xy,sum_yy,unwrapped;
+    int fit_sign;
 };
 struct visit_pal {
     struct pal_projection windows[4];
     unsigned rows, depth, inspected, next_half, offset, lock_row;
     double phase, tip, blank;
+    /* Fold on a fixed grid. Change the raster only after acquisition so
+     * independent integration windows never mix different sample clocks. */
+    double fitted_period;
     int short_run, broad_run;
     unsigned broad_first;
     bool ready, anchored, rejected, release_requested;
@@ -32,6 +38,7 @@ struct visit_pal {
 
 static double visit_line(const struct visit_pal *s)
 {
+    if(s->fitted_period>0) return s->fitted_period;
     return s->ntsc ? 15360000.0/15734.264 : pal_line_samples;
 }
 
@@ -43,6 +50,62 @@ static unsigned picture_size(const struct visit_pal *s)
 static int visit_sample(const struct pal_window *w, unsigned at)
 {
     return pal_byte(*w,(int)at);
+}
+
+/* A projection measures phase at its midpoint. Accumulate consecutive
+ * independent votes in unwrapped phase bins, separately at each depth.
+ * No ADC/visit timestamps are extrapolated across a retune. */
+static void visit_fit_vote(struct pal_projection *p,unsigned rows,unsigned depth,
+                           int bin,int sign,double delta)
+{
+    if(!sign) {p->votes=0;return;}
+    if(!p->votes || sign!=p->fit_sign || fabs(delta)>2) {
+        p->first_row=rows-depth/2;
+        p->sum_y=p->sum_xy=p->sum_yy=0;
+        p->votes=0;
+        p->unwrapped=bin-.5;
+        p->fit_sign=sign;
+    } else p->unwrapped+=delta;
+    p->sum_y+=p->unwrapped;
+    p->sum_xy+=p->unwrapped*p->votes;
+    p->sum_yy+=p->unwrapped*p->unwrapped;
+    p->votes++;
+}
+
+static void visit_fit_raster(struct visit_pal *s)
+{
+    if(!s->ready || !s->depth || s->fitted_period>0) return;
+    double nominal=visit_line(s);
+    /* One H pulse of drift over two longest windows, as in HoldAssist. */
+    double limit=4.7e-6*15360000/(2*SHAPE_DEEPEST);
+    unsigned best=0;
+    double fitted_phase=0, fitted_period=0;
+    for(unsigned d=0;d<4;d++) {
+        struct pal_projection *p=&s->windows[d];
+        unsigned n=p->votes,depth=pal_depths[d];
+        if(n<2 || (s->blank-s->tip)*p->fit_sign<=0) continue;
+        unsigned span=(n-1)*depth;
+        if(span<pal_depths[1] || span<=best) continue;
+        double mean_x=(n-1)*.5;
+        double cov=p->sum_xy-mean_x*p->sum_y;
+        double slope=cov*12./(n*((double)n*n-1));
+        double residual=p->sum_yy-p->sum_y*p->sum_y/n-slope*cov;
+        if(residual>n || fabs(slope)*(n-1)<.5) continue;
+        double bin=nominal/PAL_BINS;
+        double drift=slope*bin/depth;
+        if(fabs(drift)>limit) continue;
+        double mean_row=p->first_row+mean_x*depth;
+        double phase=p->sum_y*bin/n-mean_row*drift;
+        /* Require agreement at the last lock, not at sample zero. */
+        if(fabs(remainder(phase+s->lock_row*drift-s->phase,nominal))>phase_gate) continue;
+        best=span;
+        fitted_period=nominal+drift;
+        fitted_phase=remainder(phase,fitted_period);
+    }
+    if(best) {
+        s->fitted_period=fitted_period;
+        s->phase=fitted_phase;
+    }
 }
 
 /* Fold alternating lines as in ShapeWindows. Reject a second comparable
@@ -82,6 +145,8 @@ static void visit_vote(struct visit_pal *s, struct pal_projection *p, unsigned d
         blank=(mean[(peak+12)&127]+mean[(peak+14)&127])/2;
     }
     if(best_bin>=0) {
+        visit_fit_vote(p,s->rows,depth,best_bin,(blank-tip)*sign>=2?sign:0,
+                       remainder(best_bin-p->previous,128.));
         s->hint_row=s->rows;
         s->hint_depth=depth;
         double delta=remainder(best_bin-p->previous,128.);
@@ -110,6 +175,7 @@ static void visit_vote(struct visit_pal *s, struct pal_projection *p, unsigned d
         p->previous=best_bin;
     }
 reset:
+    if(best_bin<0) p->votes=0;
     p->polarity=sign;
     memset(p->sum,0,sizeof p->sum);
     memset(p->count,0,sizeof p->count);

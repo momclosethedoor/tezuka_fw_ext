@@ -2,7 +2,16 @@
 #ifndef OBS_FIELD_PICTURE_H
 #define OBS_FIELD_PICTURE_H
 enum { PROFILE_ROWS=48, TRACK_SLOTS=128 };
+/* A target shares the video standard and luminance template. Retuning
+ * breaks the sample clock, so keep probe cadence and H priors per RX row. */
+struct row_tracking {
+    uint32_t key, misses;
+    uint64_t epoch;
+    bool learned,ntsc;
+    double phase,tip,blank;
+};
 struct target_tracking {
+    struct row_tracking row[2];
     uint64_t generation,hz,epoch;
     unsigned misses;
     bool learned,ntsc;
@@ -15,6 +24,7 @@ struct field_picture {
     struct visit_pal sync;
     struct visit_pal alternate;
     struct target_tracking tracks[TRACK_SLOTS], *track;
+    struct row_tracking *lane;
     unsigned rotation, saved_size, profile_through;
     bool selected_ntsc, matched, profile_only;
     uint64_t first;
@@ -44,11 +54,31 @@ static void picture_begin(struct field_picture *p,const struct observation *o,ui
     memset(&p->alternate,0,sizeof p->alternate);
     p->alternate.ntsc=true;
     p->track=NULL;
+    p->lane=NULL; p->selected_ntsc=false;
     p->matched=false;
     p->rotation=0;
     p->saved_size=0;
     p->profile_through=0;
     p->profile_only=false;
+}
+
+static void picture_lane(struct field_picture *p)
+{
+    struct target_tracking *t=p->track;
+    uint32_t key=p->visit.position+1;
+    struct row_tracking *a=t->row,*b=a+1;
+    struct row_tracking *r=a->key==key?a:b->key==key?b:
+        !a->key?a:!b->key?b:a->epoch<=b->epoch?a:b;
+    if(r->key!=key) *r=(struct row_tracking){.key=key};
+    p->lane=r;
+    r->epoch=p->visit.epoch;
+    if(!t->learned || r->misses>=3) return;
+    struct visit_pal *s=t->ntsc?&p->alternate:&p->sync;
+    bool own=r->learned && r->ntsc==t->ntsc;
+    s->prior=true;
+    s->phase=own?r->phase:t->phase;
+    s->tip=s->prior_tip=own?r->tip:t->tip;
+    s->blank=s->prior_blank=own?r->blank:t->blank;
 }
 
 static void picture_target(struct field_picture *p,const struct watch_table *wat)
@@ -61,19 +91,14 @@ static void picture_target(struct field_picture *p,const struct watch_table *wat
         struct target_tracking *entry=&p->tracks[i];
         if(entry->generation==t.generation && entry->hz==t.hz) {
             p->track=entry;
-            struct visit_pal *s=entry->ntsc?&p->alternate:&p->sync;
-            s->prior=entry->learned;
-            if(s->prior) {
-                s->phase=entry->phase;
-                s->tip=s->prior_tip=entry->tip;
-                s->blank=s->prior_blank=entry->blank;
-            }
+            picture_lane(p);
             return;
         }
         if(entry->epoch<slot->epoch) slot=entry;
     }
     *slot=(struct target_tracking){.generation=t.generation,.hz=t.hz,.epoch=p->visit.epoch};
     p->track=slot;
+    picture_lane(p);
 }
 
 static void picture_result(struct field_picture *p,size_t extent)
@@ -81,11 +106,37 @@ static void picture_result(struct field_picture *p,size_t extent)
     struct target_tracking *t=p->track;
     if(!t) return;
     t->epoch=p->visit.epoch;
+    struct row_tracking *r=p->lane;
+    if(r) {
+        if(extent) {
+            r->misses=0;
+            if(t->learned && !p->profile_only) {
+                r->learned=true; r->ntsc=t->ntsc;
+                r->phase=t->phase; r->tip=t->tip; r->blank=t->blank;
+            }
+        } else {
+            /* Preserve modulo 16 when the counter wraps. */
+            r->misses=r->misses<1024?r->misses+1:17;
+            if(r->misses>=3) r->learned=false;
+        }
+    }
     if(extent) t->misses=0;
     else {
         t->misses=t->misses<1024?t->misses+1:5;
-        if(t->misses>=3) t->learned=false;
+        if(t->misses>=3) {
+            t->learned=false;
+            t->row[0].learned=t->row[1].learned=false;
+        }
     }
+}
+
+static unsigned picture_probe(const struct field_picture *p)
+{
+    if(!p->lane || !p->lane->misses) return 0;
+    /* Stagger extended probes by two local misses. Each row gets its own
+     * fourth/sixteenth opportunities even when its neighbour succeeds. */
+    unsigned turn=p->lane->misses+2u*(p->lane==&p->track->row[1]);
+    return turn%4 ? 0 : turn%16 ? pal_depths[1] : SHAPE_DEEPEST;
 }
 
 static unsigned picture_search_samples(const struct field_picture *p)
@@ -93,9 +144,9 @@ static unsigned picture_search_samples(const struct field_picture *p)
     /* Each stage must fund its next independent observation. The slower
      * PAL hypothesis sets the ceiling while the standard is uncertain. */
     unsigned rows=2*SHAPE_FIRST;
-    if(p->track && p->track->misses && p->track->misses%4==0)
-        rows=2*(p->track->misses%16==0?SHAPE_DEEPEST:pal_depths[1]);
-    if(p->track && p->track->learned) rows=(unsigned)ceil(PAL_FIELD_BYTES/pal_line_samples);
+    unsigned probe_depth=picture_probe(p);
+    if(probe_depth) rows=2*probe_depth;
+    if(p->sync.prior || p->alternate.prior) rows=(unsigned)ceil(PAL_FIELD_BYTES/pal_line_samples);
     const struct visit_pal *hypotheses[]={&p->sync,&p->alternate};
     for(unsigned i=0;i<2;i++) {
         const struct visit_pal *s=hypotheses[i];
@@ -199,7 +250,7 @@ static enum preview_result picture_copy(struct field_picture *p,const struct pre
 static void picture_from_history(struct field_picture *p,const struct preview_history *h,uint64_t through)
 {
     struct target_tracking *t=p->track;
-    if(!t || !t->learned) return;
+    if(!t || !t->learned || (p->lane && p->lane->misses>=3)) return;
     struct visit_pal *s=t->ntsc?&p->alternate:&p->sync;
     if(s->anchored) return;
     unsigned size=picture_size(s),rows=t->ntsc?240:288;
@@ -246,6 +297,7 @@ static void picture_inspect(struct field_picture *p,const struct preview_history
     if(s->ready && other->ready && !s->anchored && !other->anchored && fabs(ntsc-pal)<.5) return;
     if(ntsc>pal) s=other;
     if(!s->ready) {picture_from_history(p,h,through);return;}
+    visit_fit_raster(s);
     p->saved_size=picture_size(s);
     p->saved=picture_copy(p,h,p->first+s->offset,p->saved_size)==PREVIEW_READY;
     if(!p->saved) {p->sync.rejected=true;return;}
