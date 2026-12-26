@@ -1,6 +1,7 @@
 //! Interactive owner for the row99 guarded RAM runtime.
 #![allow(missing_docs)]
 mod calibration;
+mod cap2;
 mod fastlock_defaults;
 mod field;
 mod resident_field;
@@ -240,6 +241,7 @@ struct Shared {
     wake: Condvar,
     switch: AtomicBool,
     field_pending: AtomicBool,
+    probe: Mutex<Option<cap2::Mark>>,
     field_done: tokio::sync::watch::Sender<()>,
     finish_pass: AtomicBool,
     shutdown: AtomicBool,
@@ -639,6 +641,7 @@ async fn status(State(shared): State<Arc<Shared>>, Query(query): Query<StatusQue
 // the last byte is consumed. Backpressure is bounded to four 128 KiB chunks.
 async fn iq_burst(State(shared): State<Arc<Shared>>,Json(req):Json<Value>)
     -> Result<axum::body::Body,StatusCode> {
+    if req["mode"]=="cap2" {return cap2::capture(shared,req).await;}
     use crate::system_reader::IQ_STREAM;
     use std::{io::Read,process::{Command,Stdio}};
     let bits=req["bits"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
@@ -2492,17 +2495,6 @@ fn worker(
                             let rf=if before["mode"]=="analysis" {
                                 ensure!(i==0 && before["analysis"]["auto_lo"]==true,"automatic analysis only");
                                 int(&before["analysis"],"center_hz",70_000_000,18_000_000_000)?
-                            } else if point.get("probe_hz").is_some() {
-                                // A digital probe has no FIELD assignment. Bind the carrier
-                                // to this confirmed scan visit; never accept an LO from the host.
-                                let hz=int(&point,"probe_hz",70_000_000,18_000_000_000)?;
-                                ensure!(before["running"]==true && visit["rx_available"]==true
-                                    && visit["transition_only"]!=true && visit["mixer"]==point["mixer"]
-                                    && point.get("target_id").is_none()
-                                    && visit["rf_ranges"].as_array().is_some_and(|ranges|ranges.iter().any(|r| {
-                                        matches!((r[0].as_u64(),r[1].as_u64()),(Some(a),Some(b)) if a<=hz && hz<b)
-                                    })), "probe outside active RF visit");
-                                hz
                             } else {
                                 let assignment=before["field_watch"]["assignments"].as_array()
                                     .and_then(|v|v.iter().find(|t| t["position"]==point["position"]
@@ -3813,7 +3805,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["iq_burst"]=json!([8,12]);
     capabilities["iq_exclusive"]=capabilities["task_map"].clone();
     capabilities["iq_point"]=json!(manual && c.external_mixer.is_none());
-    capabilities["iq_probe"]=json!(manual && c.external_mixer.is_none());
+    capabilities["cap2_probe"]=capabilities["task_map"].clone();
     capabilities["analysis_auto_lo"]=json!(manual && c.external_mixer.is_none());
     capabilities["field_profiles"]=json!(["full","color","luma"]);
     capabilities["weak_sync_marks"]=json!(regs.read(0x3b4)==0x314b5354);
@@ -3844,6 +3836,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         wake: Condvar::new(),
         switch: AtomicBool::new(false),
         field_pending: AtomicBool::new(false),
+        probe: Mutex::new(None),
         field_done: tokio::sync::watch::channel(()).0,
         finish_pass: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),

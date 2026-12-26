@@ -54,6 +54,7 @@ pub(super) fn targets(value: &Value) -> Result<Vec<Target>> {
     Ok(targets)
 }
 
+#[derive(Clone)]
 pub(super) struct Plan {
     bytes: Vec<u8>,
     summary: Value,
@@ -213,18 +214,25 @@ pub(super) struct HotPage {
     clean:Vec<u8>, version:u32, joint:bool,
     staged:Option<(u32,Value,Instant)>,
     pub(super) tasks:bool, task_rev:u32, next_rev:u32,
+    installed:Option<Plan>,
     stage_at:u64,
     published_at:u64,
 }
 
 impl HotPage {
     pub(super) fn new(rows:&[u8],version:u32,joint:bool,tasks:bool)->Self {
-        Self {clean:rows.to_vec(),version,joint,tasks,task_rev:0,next_rev:1,staged:None,stage_at:0,published_at:0}
+        Self {clean:rows.to_vec(),version,joint,tasks,task_rev:0,next_rev:1,installed:None,staged:None,stage_at:0,published_at:0}
     }
     // Publish immutable metadata before the guard swaps the descriptor.
     // Revisions belong to this installed RF map; never reuse an orphan.
     pub(super) fn publish_tasks(&mut self,fd:&File,regs:&Registers,dir:&Path,
                                  plan:&Plan)->Result<Value> {
+        let summary=self.publish_mark(fd,regs,dir,plan,None)?;
+        self.installed=Some(plan.clone());
+        Ok(summary)
+    }
+    fn publish_mark(&mut self,fd:&File,regs:&Registers,dir:&Path,plan:&Plan,
+                    mark:Option<(usize,u32)>)->Result<Value> {
         let rev=self.next_rev;
         ensure!(rev<=2047,"TSK1 revisions exhausted, stop and restart scan");
         self.next_rev+=1;
@@ -244,6 +252,10 @@ impl HotPage {
         }
         for r in plan.summary["assignments"].as_array().unwrap(){
             focus[r["position"].as_u64().unwrap() as usize]=r["focus_ms"].as_u64().unwrap_or(0) as u8;
+        }
+        if let Some((pos,job))=mark {
+            ensure!(pos<count && job!=0 && word(&dto,16+8*pos)==0 && word(&dto,20+8*pos)==0,"CAP2 visit busy");
+            put(&mut dto,16+8*pos,job);
         }
         let mut wat=plan.bytes.clone();
         put(&mut wat,8,rev);
@@ -348,6 +360,26 @@ impl HotPage {
         }
         let (cmd,placement)={
             let mut q=shared.inbox.lock().unwrap();
+            if let Some(mark)=shared.probe.lock().unwrap().take() {
+                let div=regs.read(0x2c);
+                let mut reply=None;
+                if self.tasks && state["generation"]==mark.generation && mark.version==u64::from(self.version)
+                    && q.next.is_none() && q.next_map_request.is_none() && matches!(div,2|4)
+                    && regs.read(0x30)&0x0fff_ffff==0
+                    && let Some(plan)=self.installed.clone() {
+                    match self.publish_mark(fd,regs,dir,&plan,Some((mark.position,mark.job))) {
+                        Ok(_) => {
+                            state["field_watch"]["task_revision"]=json!(self.task_rev);
+                            q.actual["field_watch"]["task_revision"]=json!(self.task_rev);
+                            reply=Some((self.task_rev,div));
+                        },
+                        Err(e)=>eprintln!("CAP2 publication: {e}"),
+                    }
+                }
+                shared.field_pending.store(q.next_map_request.is_some(),std::sync::atomic::Ordering::Release);
+                let _=mark.done.send(reply);
+                return Ok(());
+            }
             let Some((cmd,_))=q.next_map_request.as_ref() else{return Ok(())};
             (cmd.clone(),q.placement.take())
         };
