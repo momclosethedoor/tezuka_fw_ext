@@ -39,11 +39,13 @@ pub(super) struct Target {
     focus_ms: Option<u32>,
 }
 
+// obs-field-picture.h tracks one (generation, Hz) per target, shared by A/B.
+pub(super) const TARGET_LIMIT:usize=128;
 pub(super) fn targets(value: &Value) -> Result<Vec<Target>> {
     if value.is_null() { return Ok(Vec::new()); }
     let targets: Vec<Target> = serde_json::from_value(value.clone()).context("field_targets")?;
     let mut ids = BTreeSet::new();
-    ensure!(targets.len() <= 10 && targets.iter().all(|t| t.target_id > 0 && ids.insert(t.target_id)
+    ensure!(targets.len() <= TARGET_LIMIT && targets.iter().all(|t| t.target_id > 0 && ids.insert(t.target_id)
         && t.generation > 0 && (70_000_000..=t.hi_hz).contains(&t.lo_hz)
         && t.focus_ms.is_none_or(|ms| (1..=90).contains(&ms))
         && t.hi_hz <= super::plan_math::MAX_RF), "resident FIELD targets, unique IDs and RF bounds");
@@ -177,11 +179,13 @@ pub(super) fn only_field_change(scan:&Value, cmd:&Value)->bool {
 pub(super) struct HotPage {
     clean:Vec<u8>, version:u32, joint:bool,
     staged:Option<(u32,Value,Instant)>,
+    stage_at:u64,
+    published_at:u64,
 }
 
 impl HotPage {
     pub(super) fn new(rows:&[u8],version:u32,joint:bool)->Self {
-        Self {clean:rows.to_vec(),version,joint,staged:None}
+        Self {clean:rows.to_vec(),version,joint,staged:None,stage_at:0,published_at:0}
     }
     fn stage(&self,fd:&std::fs::File,dir:&Path,state:&Value,cmd:&Value,
              placement:Option<Placement>)->Result<(u32,Value,Instant)> {
@@ -224,6 +228,7 @@ impl HotPage {
                 "FIELD NEXT not on a full RF wrap");
             let mut q=shared.inbox.lock().unwrap();
             let (request,at)=q.next_map_request.take().context("missing FIELD request")?;
+            shared.field_pending.store(false,std::sync::atomic::Ordering::Release);
             self.version=*version;
             summary["epoch"]=json!(anchor);
             state["field_watch"]=summary.take();
@@ -235,6 +240,7 @@ impl HotPage {
             q.applied_id=request["id"].clone();
             q.receipt_ns=super::clock_ns();
             q.command_timing=json!({"id":q.applied_id,"received_ns":at.to_string(),
+                "field_stage_ns":self.stage_at.to_string(),"field_published_ns":self.published_at.to_string(),
                 "completed_ns":q.receipt_ns.to_string(),"field_next":true});
             q.error=Value::Null;
             self.staged=None;
@@ -245,11 +251,13 @@ impl HotPage {
             let Some((cmd,_))=q.next_map_request.as_ref() else{return Ok(())};
             (cmd.clone(),q.placement.take())
         };
+        self.stage_at=super::clock_ns();
         match self.stage(fd,dir,state,&cmd,placement) {
-            Ok(page)=>self.staged=Some(page),
+            Ok(page)=>{self.published_at=super::clock_ns();self.staged=Some(page);},
             Err(error)=>{
                 let mut q=shared.inbox.lock().unwrap();
                 q.next_map_request=None;
+                shared.field_pending.store(false,std::sync::atomic::Ordering::Release);
                 q.failed_id=cmd["id"].clone();
                 q.error=json!(error.to_string());
             }

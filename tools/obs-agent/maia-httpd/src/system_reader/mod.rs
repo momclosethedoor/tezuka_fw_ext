@@ -417,7 +417,11 @@ impl Hardware{
    (q.stalled)(sample);
    return Err(progress::LOST.into());
   }
-  (q.progress)(if observed.is_some(){sample}else{Value::Null});
+  // Physical FIELD pages change without replacing the RF execution. Only the
+  // runtime can validate the exact applied FIELD version/anchor pair.
+  let possible_field=q.field_poll.is_some() && execution.is_some_and(|e|
+    s.cookie==e.run && map.is_some_and(|(_,a)| a>e.anchor && epoch>=a));
+  (q.progress)(if observed.is_some() || possible_field {sample}else{Value::Null});
   Ok(())
  }
  fn stop(&mut self){self.valid=0;self.w(0x54,4);self.active=false;}
@@ -563,6 +567,7 @@ pub(crate) struct RunControl<'a>{
  pub version:u32,
  pub stop:&'a AtomicBool,
  pub finish_pass:&'a AtomicBool,
+ pub field_poll:Option<(&'a AtomicBool,&'a dyn Fn()->R<()>)>,
  pub started:&'a dyn Fn(Header,Execution),
  pub trace:&'a dyn Fn(&'static str),
  pub route:&'a dyn Fn(u32,u64,u32,u32,u32)->R<Option<u32>>,
@@ -745,6 +750,7 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
    zoom.borrow().as_ref().is_none_or(|stream|stream.keeps_record(h,initial_anchor,next))
   };
  let mut waiting_boundary=None;
+ let mut last_field_poll=Instant::now();
  let mut detector_bins=[0u8;1024];
  let mut sink=|h:Header,overview:&[u8],_owned_full:&[u8]|->R<()>{
    let filtered=filter_anchor.take();
@@ -847,6 +853,11 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
    end_link=interface_counters();end_network=network.borrow().counts();end=Some(mark(&mut io,&reader,start)?);break
   }
   if let Some(q)=control.filter(|_|c.scan){if let Err(e)=io.service_route(q){route_failure=Some(e);break;}}
+  if let Some((pending,poll))=control.and_then(|q|q.field_poll)
+     && pending.load(Ordering::Acquire) && last_field_poll.elapsed()>=Duration::from_millis(1) {
+   if let Err(e)=poll(){route_failure=Some(e);break;}
+   last_field_poll=Instant::now();
+  }
   if status_due.elapsed()>=progress::POLL{
     if let (Some(zoom),Some(config))=(zoom.borrow_mut().as_mut(),roi_control){
     #[cfg(feature="scan-stream-bench")]

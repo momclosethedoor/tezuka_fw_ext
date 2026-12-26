@@ -239,6 +239,7 @@ struct Shared {
     loop_config: Option<Mutex<loop_grid::Store>>,
     wake: Condvar,
     switch: AtomicBool,
+    field_pending: AtomicBool,
     finish_pass: AtomicBool,
     shutdown: AtomicBool,
     transport: session::Transport,
@@ -857,6 +858,7 @@ async fn submit(
         resident_field::only_field_change(&q.actual["scan"],&cmd) {
         q.placement=placement;
         q.next_map_request=Some((cmd.clone(),clock_ns()));
+        shared.field_pending.store(true,Ordering::Release);
         return (StatusCode::ACCEPTED,Json(json!({"accepted_id":id})));
     }
     let id = id.clone();
@@ -1957,6 +1959,7 @@ fn continuous_with_spectrum(
         };
         let reader = crate::system_reader::run_controlled(&cfg, &crate::system_reader::RunControl {
             generation, version, stop: &shared.switch, finish_pass: &shared.finish_pass, started: &started,
+            field_poll: None,
             trace: &|stage| trace_control(stage, || json!({"id":id,"generation":generation})),
             route: &|_, _, _, _, _| Ok(None), route_released: &|_, _, _| {},
             check: &|| {
@@ -2904,6 +2907,15 @@ fn worker(
                 version:initial_version,
                 stop: &shared.switch,
                 finish_pass: &shared.finish_pass,
+                field_poll: Some((&shared.field_pending,&|| {
+                    if applied.get() && !shared.switch.load(Ordering::Acquire)
+                        && let Some(page)=field_page.borrow_mut().as_mut()
+                        && let Some(directory)=field_directory.as_deref() {
+                        page.poll(&shared,&guard_fd,&regs,directory,&mut actual.borrow_mut())
+                            .map_err(|e|e.to_string())?;
+                    }
+                    Ok(())
+                })),
                 started: &started,
                 trace: &|stage| trace_control(stage, ||json!({"id":id,"generation":generation})),
                 route: &route_fn,
@@ -2984,12 +2996,6 @@ fn worker(
                         {
                             return Err("manual TX owner or carrier lost".into());
                         }
-                    }
-                    if applied.get() && !shared.switch.load(Ordering::Acquire)
-                        && let Some(page)=field_page.borrow_mut().as_mut()
-                        && let Some(directory)=field_directory.as_deref() {
-                        page.poll(&shared,&guard_fd,&regs,directory,&mut actual.borrow_mut())
-                            .map_err(|e|e.to_string())?;
                     }
                     if next_version.is_some() && !stage_sent.get()
                         && !shared.switch.load(Ordering::Acquire) {
@@ -3108,6 +3114,7 @@ fn worker(
         {
             let mut inbox=shared.inbox.lock().unwrap();
             inbox.route_pending=Value::Null;
+            shared.field_pending.store(false,Ordering::Release);
             if let Some((request,_))=inbox.next_map_request.take() {
                 inbox.failed_id=request["id"].clone();
                 inbox.error=json!("NEXT stopped before its first observation");
@@ -3548,6 +3555,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["host_fastlock_banks"] = json!(c.fastlock_defaults.is_some());
     capabilities["lo_banks"] = json!(c.fastlock_defaults.is_some());
     capabilities["field_point_focus"] = json!(c.resident_field.is_some());
+    capabilities["field_target_limit"] = json!(resident_field::TARGET_LIMIT);
     capabilities["lo_bank_delete"] = capabilities["lo_banks"].clone();
     capabilities["hardware_profile"] = capabilities["lo_banks"].clone();
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -3573,6 +3581,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         }),
         wake: Condvar::new(),
         switch: AtomicBool::new(false),
+        field_pending: AtomicBool::new(false),
         finish_pass: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         transport: session::Transport::new(),
