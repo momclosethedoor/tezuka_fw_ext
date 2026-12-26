@@ -370,6 +370,13 @@ fn validate(v: &Value) -> Result<()> {
         roi_request(v,0)?;
         return Ok(());
     }
+    if v.get("field_limit").is_some() { int(v,"field_limit",1,128)?; }
+    if v.get("field_profile").is_some() {
+        ensure!(v["op"]=="scan" && matches!(v["field_profile"].as_str(),Some("full"|"color"|"luma")), "FIELD profile");
+    }
+    for k in ["field_fine_v","field_candidates"] {
+        ensure!(v.get(k).is_none() || (v["op"]=="scan" && v[k].is_boolean()),"invalid {k}");
+    }
     if v.get("field_targets").is_some() {
         ensure!(v["op"] == "scan" && v["planner_version"] == 2, "field_targets requires v2 scan");
         resident_field::targets(&v["field_targets"])?;
@@ -617,10 +624,66 @@ async fn status(State(shared): State<Arc<Shared>>, Query(query): Query<StatusQue
     )
 }
 
+// Only the capture helper touches the recorder. It owns the reservation until
+// the last byte is consumed. Backpressure is bounded to four 128 KiB chunks.
+async fn iq_burst(State(shared): State<Arc<Shared>>,Json(req):Json<Value>)
+    -> Result<axum::body::Body,StatusCode> {
+    use crate::system_reader::IQ_STREAM;
+    use std::{io::Read,process::{Command,Stdio}};
+    let bits=req["bits"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
+    let ms=req["ms"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
+    if !matches!(bits,8|12) || ms==0 || ms>if bits==8 {1000} else {700} {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut cmd=Command::new("/usr/libexec/zefir/obs-iq-burst");
+    cmd.arg(ms.to_string()).arg(bits.to_string()).stdout(Stdio::piped());
+    {
+        let q=shared.inbox.lock().unwrap();
+        if q.next.is_some() || q.pending.is_some() || q.next_map_request.is_some()
+            || q.actual["boot"]!=req["boot"] || q.actual["generation"]!=req["generation"] {
+            return Err(StatusCode::CONFLICT);
+        }
+        match req["mode"].as_str() {
+            Some("sweep") if q.actual["running"]==true && q.actual["mode"]=="scan"
+                && q.actual["map_version"]==req["map_version"] && q.actual["scan"].get("roi").is_none() => {
+                cmd.arg(q.actual["map_version"].as_u64().ok_or(StatusCode::CONFLICT)?.to_string());
+            },
+            Some("band") if q.actual["running"]==false && q.actual["tx"]["on"]==false => (),
+            _=>return Err(StatusCode::CONFLICT),
+        }
+        if IQ_STREAM.swap(true,Ordering::AcqRel) {return Err(StatusCode::CONFLICT);}
+    }
+    let (tx,rx)=tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(4);
+    tokio::task::spawn_blocking(move || {
+        struct Reset;
+        impl Drop for Reset {fn drop(&mut self){IQ_STREAM.store(false,Ordering::Release);}}
+        let _reset=Reset;
+        if let Ok(mut child)=cmd.spawn() {
+            let mut out=child.stdout.take().unwrap();
+            loop {
+                let mut bytes=vec![0;131072];
+                match out.read(&mut bytes) {
+                    Ok(0)=>break,
+                    Ok(n)=>{bytes.truncate(n);if tx.blocking_send(Ok(bytes)).is_err(){break;}},
+                    Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+                    Err(_)=>break,
+                }
+            }
+            drop(out);
+            if child.wait().is_ok_and(|s|s.success()){return;}
+        }
+        let _=tx.blocking_send(Err(std::io::Error::other("IQ capture rejected or incomplete")));
+    });
+    Ok(axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+}
+
 async fn submit(
     State(shared): State<Arc<Shared>>,
     Json(mut cmd): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    if crate::system_reader::IQ_STREAM.load(Ordering::Acquire) {
+        return (StatusCode::CONFLICT,Json(json!({"error":"IQ recording in progress"})));
+    }
     if cmd["op"] == "analysis" && cmd.get("k").is_none() {
         cmd["k"] = json!(DEFAULT_ANALYSIS_K);
     }
@@ -2720,7 +2783,8 @@ fn worker(
             if let Some(directory)=field_directory.as_ref() {
                 let mut renewed=Instant::now();
                 let session=resident_field::Session::start(c.resident_field.as_ref().unwrap(),
-                    directory,c.field_video.unwrap_or(c.video),&regs,&targets,field_page.is_some(),||{
+                    directory,c.field_video.unwrap_or(c.video),&regs,&targets,field_page.is_some(),
+                    &actual.borrow()["scan"],||{
                         ensure!(!shared.switch.load(Ordering::Acquire),"FFM1 startup cancelled");
                         if guard_rf && renewed.elapsed()>=Duration::from_millis(80) {
                             guard_cmd(&guard_fd,0x4606)?;
@@ -3571,6 +3635,9 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["host_fastlock_banks"] = json!(c.fastlock_defaults.is_some());
     capabilities["lo_banks"] = json!(c.fastlock_defaults.is_some());
     capabilities["field_point_focus"] = json!(c.resident_field.is_some());
+    capabilities["iq_burst"]=json!([8,12]);
+    capabilities["field_profiles"]=json!(["full","color","luma"]);
+    capabilities["weak_sync_marks"]=json!(regs.read(0x3b4)==0x314b5354);
     capabilities["field_target_limit"] = json!(resident_field::TARGET_LIMIT);
     capabilities["lo_bank_delete"] = capabilities["lo_banks"].clone();
     capabilities["hardware_profile"] = capabilities["lo_banks"].clone();
@@ -3627,6 +3694,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     });
     let control_pipe = tokio::spawn(session::serve(control_listener, shared.clone()));
     let app = Router::new()
+        .route("/api/system/iq",axum::routing::post(iq_burst))
         .route("/api/system/control", get(status).post(submit))
         .route("/api/system/fastlock/export",get(export_fastlock))
         .route("/api/system/fastlock/validate",axum::routing::post(validate_fastlock))

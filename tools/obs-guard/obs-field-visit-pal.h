@@ -1,4 +1,4 @@
-/* PAL watch code 24, 15.36 MS/s. All coordinates are visit-relative. */
+/* PAL/NTSC on a session-selected REAL8 clock. All coordinates are visit-relative. */
 #ifndef OBS_VISIT_PAL_H
 #define OBS_VISIT_PAL_H
 #include "obs-field-pal-raster.h"
@@ -6,11 +6,14 @@
 #include <math.h>
 static bool soft_marks;
 
-enum { PAL_BINS=128, PAL_FIELD_BYTES=307200, PAL_PICTURE_BYTES=306500 };
-static const double pal_line_samples=983.04;
+enum { PAL_BINS=128 };
+#define PAL_FIELD_BYTES ((unsigned)FIELD_SAMPLES(307200))
+#define PAL_PICTURE_BYTES ((unsigned)FIELD_SAMPLES(306500))
+#define pal_line_samples (983.04*FIELD_SCALE)
 static const unsigned pal_depths[]={32,128,256,512};
 enum { SHAPE_FIRST=32, SHAPE_DEEPEST=512, FIELD_TOLERANCE_LINES=2 };
-static const double phase_gate=15.36, phase_slew=4.608; /* 1 us and 0.3 us at code 24 */
+#define phase_gate (15.36*FIELD_SCALE)
+#define phase_slew (4.608*FIELD_SCALE)
 struct pal_projection {
     int sum[PAL_BINS], count[PAL_BINS];
     double squares, previous;
@@ -21,6 +24,7 @@ struct pal_projection {
 };
 struct visit_pal {
     struct pal_projection windows[4];
+    unsigned strong_seen, weak_seen, weak_used;
     unsigned rows, depth, inspected, next_half, offset, lock_row;
     double phase, tip, blank;
     /* Fold on a fixed grid. Change the raster only after acquisition so
@@ -40,12 +44,12 @@ struct visit_pal {
 static double visit_line(const struct visit_pal *s)
 {
     if(s->fitted_period>0) return s->fitted_period;
-    return s->ntsc ? 15360000.0/15734.264 : pal_line_samples;
+    return s->ntsc ? (double)FIELD_FS/15734.264 : pal_line_samples;
 }
 
 static unsigned picture_size(const struct visit_pal *s)
 {
-    return s->ntsc ? 255600u : PAL_PICTURE_BYTES;
+    return s->ntsc ? (unsigned)FIELD_SAMPLES(255600) : PAL_PICTURE_BYTES;
 }
 
 static int visit_sample(const struct pal_window *w, unsigned at)
@@ -78,7 +82,7 @@ static void visit_fit_raster(struct visit_pal *s)
     if(!s->ready || !s->depth || s->fitted_period>0) return;
     double nominal=visit_line(s);
     /* One H pulse of drift over two longest windows, as in HoldAssist. */
-    double limit=4.7e-6*15360000/(2*SHAPE_DEEPEST);
+    double limit=4.7e-6*FIELD_FS/(2*SHAPE_DEEPEST);
     unsigned best=0;
     double fitted_phase=0, fitted_period=0;
     for(unsigned d=0;d<4;d++) {
@@ -197,13 +201,13 @@ static void visit_vertical(struct visit_pal *s, const struct preview_history *h,
     }
     while(true) {
         int at=(int)lround(s->phase+s->next_half*half);
-        if(at+475>(int)end) break;
+        if(at+FIELD_SAMPLES(455)+16>(int)end) break;
         s->next_half++;
         if(at<0) continue;
         struct pal_window w={h->bytes,h->capacity,(size_t)((first+at)%h->capacity)};
-        bool pulse=sign*(pal_level(w,16)-mid)<0;
-        bool tail=sign*(pal_level(w,455)-mid)>0;
-        double a=sign*(pal_level(w,177)-mid), b=sign*(pal_level(w,311)-mid);
+        bool pulse=sign*(pal_level(w,FIELD_SAMPLES(16))-mid)<0;
+        bool tail=sign*(pal_level(w,FIELD_SAMPLES(455))-mid)>0;
+        double a=sign*(pal_level(w,FIELD_SAMPLES(177))-mid), b=sign*(pal_level(w,FIELD_SAMPLES(311))-mid);
         if(pulse && tail && a>0 && b>0) {
             if(s->broad_run) s->short_run=0;
             s->short_run++; s->broad_run=0;
@@ -246,10 +250,10 @@ static bool visit_broad_train(const int8_t *raw,unsigned size,const struct visit
     unsigned n=0,train=s->ntsc?6:5;
     for(;n<MAX_HALVES;n++) {
         unsigned at=(unsigned)lround(phase+n*half);
-        if(at+475>=size) break;
+        if(at+FIELD_SAMPLES(455)+16>=size) break;
         int tip=0,mid=0,tail=0;
         for(unsigned j=0;j<16;j++) {
-            tip+=raw[at+16+j]; mid+=raw[at+177+j]+raw[at+311+j]; tail+=raw[at+455+j];
+            tip+=raw[at+FIELD_SAMPLES(16)+j]; mid+=raw[at+FIELD_SAMPLES(177)+j]+raw[at+FIELD_SAMPLES(311)+j]; tail+=raw[at+FIELD_SAMPLES(455)+j];
         }
         double broad=(tail-.5*mid)*scale;
         bool pulse=(tail-tip)*scale>.2;
@@ -300,7 +304,7 @@ static void visit_pal_update(struct visit_pal *s,const struct preview_history *h
         const uint8_t *m=memchr(base,128,n);
         /* A candidate may refine an existing phase only after independent
          * tip/blank checks below. It never seeds a run of trusted marks. */
-        if(soft_marks && (s->depth || s->prior)) {
+        if(soft_marks) {
             const uint8_t *candidate=memchr(base,129,m?(size_t)(m-base):n);
             if(candidate) m=candidate;
         }
@@ -314,14 +318,16 @@ static void visit_pal_update(struct visit_pal *s,const struct preview_history *h
         double period=visit_line(s);
         if(pos>=s->marked_through && pos+115<end) {
             if(trusted) {
+                s->strong_seen++;
                 double delta=pos-s->last_mark;
                 s->mark_run=fabs(delta-period)<=2 ? s->mark_run+1 : 1;
                 s->last_mark=pos;
             }
+            if(!trusted) s->weak_seen++;
             s->marked_through=pos+1;
             if(trusted && s->mark_run>=24 && (!s->depth || s->from_marks)) {
                 struct pal_window w={h->bytes,h->capacity,(size_t)(cursor%h->capacity)};
-                double tip=pal_level(w,18), blank=pal_level(w,96);
+                double tip=pal_level(w,FIELD_SAMPLES(18)), blank=pal_level(w,FIELD_SAMPLES(96));
                 if(fabs(blank-tip)>=4) {
                     s->phase=fmod(pos,period);
                     s->tip=tip; s->blank=blank; s->from_marks=true;
@@ -331,11 +337,12 @@ static void visit_pal_update(struct visit_pal *s,const struct preview_history *h
                 double residual=remainder(pos-s->phase,period);
                 if(fabs(residual)<=phase_gate) {
                     struct pal_window w={h->bytes,h->capacity,(size_t)(cursor%h->capacity)};
-                    double swing=pal_level(w,96)-pal_level(w,18);
+                    double swing=pal_level(w,FIELD_SAMPLES(96))-pal_level(w,FIELD_SAMPLES(18));
                     if(swing*(s->blank-s->tip)>0 && fabs(swing)>=.5*fabs(s->blank-s->tip)) {
                         if(s->sparse_mark && pos-s->sparse_mark <= SHAPE_FIRST*period) {
                             s->phase+=fmax(-phase_slew,fmin(phase_slew,residual));
                             s->lock_row=(unsigned)(pos/period); s->corrections++;
+                            if(!trusted) s->weak_used++;
                         }
                         s->sparse_mark=pos;
                     }
@@ -355,7 +362,14 @@ static void visit_pal_update(struct visit_pal *s,const struct preview_history *h
             int squares=0;
             for(int i=0;i<PAL_BINS;i++,sample+=bin_step) {
                 int v=visit_sample(&w,sample>>16);
-                if(v==-128 || (soft_marks && v==-127)) continue;
+                if(v==-128 || (soft_marks && v==-127)) {
+                    // A dense train of actual edges may erase the same bin on
+                    // every line. Use its immediate video neighbour for shape
+                    // only. Never count that neighbour as a measured edge.
+                    if(!soft_marks) continue;
+                    v=visit_sample(&w,(sample>>16)+1);
+                    if(v<=-127) continue;
+                }
                 s->windows[0].sum[i]+=v;
                 s->windows[0].count[i]++;
                 squares+=v*v;

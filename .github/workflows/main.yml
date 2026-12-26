@@ -214,6 +214,8 @@ jobs:
           (cd zefir-arm && sha256sum -c SHA256SUMS)
           overlay=board/tezuka/nano/overlay_goofy
           install -Dm755 zefir-arm/maia-httpd "$overlay/usr/bin/maia-delivery"
+          install -Dm755 zefir-arm/obs-task-map "$overlay/usr/libexec/zefir/obs-task-map"
+          install -Dm755 zefir-arm/obs-iq-burst "$overlay/usr/libexec/zefir/obs-iq-burst"
           install -Dm755 zefir-arm/obs-ffm1-iio "$overlay/usr/libexec/zefir/obs-ffm1-iio"
 
       - name: Stage verified Nano factory calibration

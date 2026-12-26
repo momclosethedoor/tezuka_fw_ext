@@ -401,9 +401,12 @@ const FFM1_SESSION: usize = 0x354;
 
 impl Session {
     pub(super) fn start(config: &Config, directory: &Path, peer: SocketAddr, regs: &Registers,
-        targets: &[Target], hot:bool, mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
+        targets: &[Target], hot:bool, settings:&Value, mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
         let log=directory.join("collector.log");
         let mut command=Command::new(&config.collector);
+        command.env("OBS_FIELD_PROFILE",settings["field_profile"].as_str().unwrap_or("color"));
+        if let Some(v)=settings["field_fine_v"].as_bool() {command.env("OBS_FIELD_FINE_V",if v {"1"} else {"0"});}
+        if let Some(v)=settings["field_candidates"].as_bool() {command.env("OBS_SYNC_CANDIDATES",if v {"1"} else {"0"});}
         if hot { command.env("OBS_HOT_FIELD","1"); }
         command.arg(directory).arg(config.timeout_ms.to_string())
             .env("OBS_FFM1_HOST",peer.ip().to_string()).env("OBS_FFM1_PORT",peer.port().to_string());

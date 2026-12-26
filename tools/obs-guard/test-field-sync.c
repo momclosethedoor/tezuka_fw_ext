@@ -15,7 +15,7 @@ static void vote(struct visit_pal *s,unsigned bin)
 
 static void check_broad_train(struct visit_pal s,int polarity)
 {
-    static int8_t samples[PAL_PICTURE_BYTES];
+    static int8_t samples[306500];
     memset(samples,0,sizeof samples);
     unsigned size=picture_size(&s), train=s.ntsc?6:5;
     double period=visit_line(&s);

@@ -188,7 +188,7 @@ static void line_profile(const struct field_picture *p,double edge,double period
         for(unsigned row=begin;row<end;row++) {
             unsigned x=(unsigned)(edge+row*period);
             int line=0;
-            for(unsigned k=0;k<256;k++) line+=(int8_t)p->bytes[x+170+3*k];
+            for(unsigned k=0;k<256;k++) line+=(int8_t)p->bytes[x+FIELD_SAMPLES(170+3*k)];
             if(lines) lines[row]=(int16_t)line;
             sum+=line;
         }
@@ -316,7 +316,7 @@ static void picture_inspect(struct field_picture *p,const struct preview_history
 {
     if(!p->visit.visit_offsets || p->sync.rejected || through<=p->first) return;
     if(!p->marker_checked) {
-        const uint8_t header[]={128,128,128,WATCH_REAL8_CODE | (soft_marks?SOFT_SEGMENT:0)};
+        const uint8_t header[]={128,128,128,FIELD_CODE | (soft_marks?SOFT_SEGMENT:0)};
         if(p->first<sizeof header || p->first-sizeof header<h->consumed-h->retained) {
             p->sync.rejected=true; return;
         }
@@ -435,7 +435,7 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
              * past the last same-visit observed DMA boundary. */
             start=p->first;
             length=p->sync.inspected>PAL_FIELD_BYTES?PAL_FIELD_BYTES:p->sync.inspected;
-            if(length<300000) return PREVIEW_READY;
+            if(length<(size_t)FIELD_SAMPLES(300000)) return PREVIEW_READY;
         }
         enum preview_result copy=picture_copy(p,h,start,length);
         if(copy!=PREVIEW_READY) return copy;
@@ -446,7 +446,7 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
                 length,r.edge,r.period,r.tip,r.blank,r.lines,r.vertical);
             if(native && r.vertical)
                 *a=(struct raster_anchor){o->epoch,t.generation,t.hz,wat->revision,o->version,o->position,r.edge};
-            if(native && o->visit_offsets && r.edge>0 && r.edge+287*r.period+936<length) {
+            if(native && o->visit_offsets && r.edge>0 && r.edge+287*r.period+FIELD_SAMPLES(936)<length) {
                 picture_begin(p,o,origin);
                 picture_target(p,wat);
                 if(p->track) {
@@ -469,15 +469,15 @@ static enum preview_result picture_publish(struct field_picture *p,const struct 
                  "\"visit_end_byte\":%u",stream_origin(o),o->limit);
     int n=snprintf(meta,sizeof meta,"{\"kind\":\"field\",\"epoch\":%llu,\"map_version\":%u,"
         "\"target_position\":%u,\"target_hz\":%llu,\"watch_revision\":%llu,\"watch_generation\":%llu,"
-        "\"source_first\":%u,\"source_end\":%u,\"pl_outcome\":%u,\"code\":24,\"g\":0,\"fs\":15360000,"
+        "\"source_first\":%u,\"source_end\":%u,\"pl_outcome\":%u,\"code\":%d,\"g\":0,\"fs\":%d,"
         "\"delivery\":\"selected\",\"started\":1,\"error\":0,\"first\":0,\"end\":%zu,"
         "\"fm_triggered\":true,\"active_rows\":%u,\"field_first_byte\":0,\"finite_field\":%s,"
         "\"qualified_field\":%s,\"estimated_field\":%s,\"epoch_proven\":%s,\"focus_expired\":%s,"
         "\"arm_released\":%s,\"task_revision\":%u,\"weak_sync_marks\":%s%s%s}",
         (unsigned long long)o->epoch,o->version,o->position,(unsigned long long)t.hz,
         (unsigned long long)wat->revision,(unsigned long long)t.generation,(uint32_t)start,
-        (uint32_t)(start+length),o->outcome,native?length:0,
-        ((native && length>=254000 && length<=258000) || (!native && o->visit_offsets && p->selected_ntsc))?240u:288u,
+        (uint32_t)(start+length),o->outcome,FIELD_CODE,FIELD_FS,native?length:0,
+        ((native && length>=(size_t)FIELD_SAMPLES(254000) && length<=(size_t)FIELD_SAMPLES(258000)) || (!native && o->visit_offsets && p->selected_ntsc))?240u:288u,
         qualified,qualified,native?"false":"true",qualified,
         o->focus_expired?"true":"false",!native && o->visit_offsets && p->sync.release_requested?"true":"false",
         o->task_revision,soft_marks?"true":"false",visit_bounds,geometry);

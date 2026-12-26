@@ -6,6 +6,7 @@ mod view_batch;
 mod view_pace;
 mod view_send;
 use view_send::send_view_packets;
+pub(crate) static IQ_STREAM: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 mod sweep_delivery;
 mod progress;
 mod obn3;
@@ -795,7 +796,9 @@ fn execute(c:&Config,control:Option<&RunControl<'_>>)->R<()>{
     if view::view_len(h)!=0{network.borrow_mut().suppressed+=1;}
    &[][..]
   }else{overview};
-  if let Some(sock)=&socket{
+  if crate::system_reader::IQ_STREAM.load(Ordering::Acquire) {
+    network.borrow_mut().suppressed+=1;
+  } else if let Some(sock)=&socket{
    if control.is_none() && !overview.is_empty() && overview.len()!=wire_view_bins{return Err("delivery VIEW geometry differs from active descriptor".into())}
    let mut net=network.borrow_mut();
    if execution.get().is_some_and(|e|h.epoch<e.anchor){net.suppressed+=1;return Ok(())}

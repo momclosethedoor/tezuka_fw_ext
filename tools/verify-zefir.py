@@ -97,7 +97,7 @@ def main(images, agent, expected_seed=""):
         if node.startswith('/configurations/config@') and name == 'fpga':
             assert value == b'fpga@1\0'
     assert hashlib.sha256(tree['/images/fpga@1', 'data']).hexdigest() == (
-        '92ebfc4d9f87c420acacf48c9b067433c031e8dccaedff32fc0ea5c10a05bc2f')
+        'd373f1d9525b45e88658a72910b3ce74de0f622fddceee0dcd559d011da11217')
     dt = fdt(tree['/images/fdt@1', 'data'])
     assert dt['/memory', 'reg'] == bytes.fromhex('0000000020000000')
     phy, = [node for node, prop in dt
@@ -174,7 +174,7 @@ def main(images, agent, expected_seed=""):
     for device in (b'stdin', b'stdout', b'stderr'):
         assert [entry for entry in env if entry.startswith(device + b'=')] == [
             device + b'=serial@e0001000']
-    print('Verified Nano FIT, RFV1 FIELD bitstream, ARM runtime, ZEFIR branding and QSPI layout.')
+    print('Verified Nano FIT, TSK1 RFV1 FIELD bitstream, ARM runtime, ZEFIR branding and QSPI layout.')
 
 
 if __name__ == '__main__':

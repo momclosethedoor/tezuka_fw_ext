@@ -483,7 +483,7 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
                    picture->sync.mark_run<8 && picture->alternate.mark_run<8;
         /* One DMA block accounts for quantisation at a visit boundary.
          * The sample-domain decision normally ends the visit first. */
-        uint32_t watchdog=(uint32_t)ceil((limit+BLOCK)*(62500000./REAL8_BYTES_PER_S));
+        uint32_t watchdog=(uint32_t)ceil((limit+BLOCK)*(62500000./FIELD_FS));
         if(!blind || watchdog<budget) budget=watchdog;
         if(budget>hard_ticks) budget=hard_ticks;
     }
@@ -524,7 +524,7 @@ static int report(const struct field_picture *p,const struct observation *o, con
         int n=snprintf(metadata+count-1,sizeof metadata-count+1,
             ",\"focus_expired\":%u,\"bad_marker\":%u,\"rows\":[%u,%u],\"depth\":[%u,%u],"
             "\"hint\":[%u,%u],\"marks\":[%u,%u],\"anchored\":%u,\"profile\":%u,\"drops\":%u,"
-            "\"probe_depth\":%u,\"row_misses\":%u,\"fit_samples\":%.5f,\"fine_v\":%u,\"fine_delta\":%d}\n",
+            "\"probe_depth\":%u,\"row_misses\":%u,\"fit_samples\":%.5f,\"fine_v\":%u,\"fine_delta\":%d,\"fs\":%d,\"strong_seen\":%u,\"weak_seen\":%u,\"weak_used\":%u}\n",
             (unsigned)o->focus_expired,(unsigned)(seen && p->sync.rejected),
             seen?p->sync.rows:0, seen?p->alternate.rows:0,
             seen?p->sync.depth:0, seen?p->alternate.depth:0,
@@ -533,7 +533,8 @@ static int report(const struct field_picture *p,const struct observation *o, con
             (unsigned)(seen && s->anchored),(unsigned)(seen && p->profile_only),receipt_drops,
             seen && !p->sync.prior && !p->alternate.prior ? picture_probe(p):0,
             seen && p->lane?p->lane->misses:0, seen && o->outcome!=1?s->fitted_period:0.0,
-            (unsigned)p->fine_v,seen?p->fine_delta:0);
+            (unsigned)p->fine_v,seen?p->fine_delta:0,FIELD_FS,
+            seen?s->strong_seen:0,seen?s->weak_seen:0,seen?s->weak_used:0);
         if(n<=0 || (size_t)n>=sizeof metadata-count+1 ||
            write(STDOUT_FILENO,metadata,(size_t)(count-1+n))!=(ssize_t)(count-1+n)) ++receipt_drops;
         return !known;
@@ -626,7 +627,13 @@ int main(int argc,char **argv)
 #endif
     oldmode=reg[0x38/4];oldcode=reg[0x40/4];oldtimeout=reg[0x28c/4];
     oldrun=reg[RUN/4];stream_owned=1;
-    write_reg(reg,RUN,0);write_reg(reg,0x38,1);write_reg(reg,0x40,24);
+    const char *profile=getenv("OBS_FIELD_PROFILE");
+    if(visit_offsets && profile) {
+        if(!strcmp(profile,"color")) field_quarters=3;
+        else if(!strcmp(profile,"luma")) field_quarters=2;
+        else if(strcmp(profile,"full")) goto done;
+    }
+    write_reg(reg,RUN,0);write_reg(reg,0x38,1);write_reg(reg,0x40,FIELD_CODE);
     if(task_supported) {
         oldsoft=reg[SYNC_CANDIDATES/4];
         write_reg(reg,SYNC_CANDIDATES,soft_marks);
