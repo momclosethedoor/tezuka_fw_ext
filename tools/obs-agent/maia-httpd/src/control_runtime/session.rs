@@ -230,12 +230,26 @@ async fn receive(socket: &mut TcpStream, buffer: &mut BytesMut) -> Option<(u64, 
 
 async fn run(socket: &mut TcpStream, shared: &Arc<Shared>, serial: u64) {
     let mut routes = shared.transport.route.subscribe();
+    let mut field_done=shared.field_done.subscribe();
+    let mut waiting:Option<(u64,Option<String>,tokio::time::Instant)>=None;
     routes.mark_changed();
     let mut lease = None;
     let mut input = BytesMut::with_capacity(4096);
     let mut shutdown = tokio::time::interval(Duration::from_secs(1));
     loop {
+        let deadline=waiting.as_ref().map(|(_,_,until)|*until);
         let outgoing = tokio::select! {
+            // Only defer the matching status reply. Route acknowledgements,
+            // leases and preemptive STOP remain live on the same connection.
+            _ = async {
+                if let Some(until)=deadline {
+                    let _=tokio::time::timeout_at(until,field_done.changed()).await;
+                }
+            }, if deadline.is_some() => {
+                let Some((id,map_ref,_))=waiting.take() else {continue};
+                let Json(body)=status(State(shared.clone()),Query(StatusQuery{map_ref})).await;
+                json!({"op":"response","id":id,"status":200,"body":body})
+            }
             _ = shutdown.tick() => {
                 if STOP_RUNTIME.load(Ordering::Acquire) { break; }
                 continue;
@@ -271,13 +285,33 @@ async fn run(socket: &mut TcpStream, shared: &Arc<Shared>, serial: u64) {
                     Some("status") => {
                         let Some(id) = request["id"].as_u64() else { break };
                         let map_ref = request["map_ref"].as_str().map(str::to_owned);
+                        waiting=None;
+                        if let Some(after)=request["after_field"].as_str() {
+                            // Subscribe before checking the request under the
+                            // same lock used to commit the physical page.
+                            field_done.borrow_and_update();
+                            let pending={
+                                let q=shared.inbox.lock().unwrap();
+                                shared.field_pending.load(Ordering::Acquire)
+                                    && q.next_map_request.as_ref().is_some_and(|(cmd,_)|cmd["id"]==after)
+                            };
+                            if pending {
+                                waiting=Some((id,map_ref,tokio::time::Instant::now()+Duration::from_millis(500)));
+                                continue;
+                            }
+                        }
                         let Json(body) = status(State(shared.clone()), Query(StatusQuery { map_ref })).await;
                         json!({"op":"response", "id":id, "status":200, "body":body})
                     }
                     Some("command") => {
                         let Some(id) = request["id"].as_u64() else { break };
+                        waiting=None;
                         let mut request = request;
-                        let (code, Json(body)) = submit(State(shared.clone()), Json(request["body"].take())).await;
+                        let (code, Json(mut body)) = submit(State(shared.clone()), Json(request["body"].take())).await;
+                        if body["field_next"]==true {
+                            body["arm_submit_us"]=json!((clock_ns().saturating_sub(received_ns))/1000);
+                            body["field_receipt"]=json!(true);
+                        }
                         json!({"op":"response", "id":id, "status":code.as_u16(), "body":body})
                     }
                     _ => break,

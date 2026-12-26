@@ -262,6 +262,7 @@ impl HotPage {
                 "completed_ns":q.receipt_ns.to_string(),"field_next":true});
             q.error=Value::Null;
             self.staged=None;
+            shared.field_done.send_replace(());
             return Ok(());
         }
         let (cmd,placement)={
@@ -278,6 +279,7 @@ impl HotPage {
                 shared.field_pending.store(false,std::sync::atomic::Ordering::Release);
                 q.failed_id=cmd["id"].clone();
                 q.error=json!(error.to_string());
+                shared.field_done.send_replace(());
             }
         }
         Ok(())

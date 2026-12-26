@@ -240,6 +240,7 @@ struct Shared {
     wake: Condvar,
     switch: AtomicBool,
     field_pending: AtomicBool,
+    field_done: tokio::sync::watch::Sender<()>,
     finish_pass: AtomicBool,
     shutdown: AtomicBool,
     transport: session::Transport,
@@ -860,7 +861,7 @@ async fn submit(
         q.placement=placement;
         q.next_map_request=Some((cmd.clone(),clock_ns()));
         shared.field_pending.store(true,Ordering::Release);
-        return (StatusCode::ACCEPTED,Json(json!({"accepted_id":id})));
+        return (StatusCode::ACCEPTED,Json(json!({"accepted_id":id,"field_next":true})));
     }
     let id = id.clone();
     q.placement=placement;
@@ -3119,6 +3120,7 @@ fn worker(
             if let Some((request,_))=inbox.next_map_request.take() {
                 inbox.failed_id=request["id"].clone();
                 inbox.error=json!("NEXT stopped before its first observation");
+                shared.field_done.send_replace(());
             }
         }
         if stalled {
@@ -3583,6 +3585,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         wake: Condvar::new(),
         switch: AtomicBool::new(false),
         field_pending: AtomicBool::new(false),
+        field_done: tokio::sync::watch::channel(()).0,
         finish_pass: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         transport: session::Transport::new(),
