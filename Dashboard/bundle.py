@@ -48,9 +48,11 @@ def build_signals():
 npm_install()
 build_signals()
 
+# Use the production UMD globals from the same integrity-checked npm ci
+# as esbuild. No second download or mutable vendor cache during packaging.
 VENDOR = [
-    ('vendor/react.js',     'https://unpkg.com/react@18.3.1/umd/react.production.min.js'),
-    ('vendor/react-dom.js', 'https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js'),
+    'node_modules/react/umd/react.production.min.js',
+    'node_modules/react-dom/umd/react-dom.production.min.js',
 ]
 
 # Load order matters — same as the <script> tags in Tezuka Dashboard.html
@@ -77,18 +79,6 @@ SOURCES = [
     ('jsx', 'rftest.jsx'),
     ('jsx', 'app.jsx'),
 ]
-
-def fetch_vendor(rel, url):
-    path = os.path.join(HERE, rel)
-    if not os.path.exists(path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        print(f'[bundle] downloading {rel}...', file=sys.stderr)
-        
-        # Use a pure system call to curl
-        # -L follows redirects, -s silences progress bars (but keeps errors on failure)
-        subprocess.run(['curl', '-L', '-s', '-f', '-o', path, url], check=True)
-        
-    return open(path, encoding='utf-8').read()
 
 def read(rel):
     src = open(os.path.join(HERE, rel), encoding='utf-8').read()
@@ -120,9 +110,9 @@ out.append(f'''\
 out.append(read('styles.css'))
 out.append('</style>\n')
 
-for rel, url in VENDOR:
+for rel in VENDOR:
     out.append('<script>\n')
-    out.append(fetch_vendor(rel, url))
+    out.append(read(rel))
     out.append('\n</script>\n')
 
 out.append('</head>\n<body>\n<div id="root"></div>\n')

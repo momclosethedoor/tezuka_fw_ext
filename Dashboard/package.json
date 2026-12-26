@@ -1,6 +1,8 @@
 {
   "dependencies": {
     "@jtarrio/signals": "0.10.1",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
   }
 }
