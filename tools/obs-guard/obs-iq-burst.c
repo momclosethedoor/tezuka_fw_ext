@@ -55,7 +55,9 @@ static uint64_t epoch(volatile uint32_t *r){
     return ((uint64_t)hi<<32)|lo;
 }
 int main(int argc,char **argv){
-    int tuned=argc==5 && strcmp(argv[3],"rx")==0;
+    int mix=argc==6 && strcmp(argv[3],"mix")==0;
+    uint64_t pll=mix?strtoull(argv[5],NULL,10):0;
+    int tuned=mix || (argc==5 && strcmp(argv[3],"rx")==0);
     CHECK(argc==3||argc==4||tuned,"usage: iq-burst ms bits [active RF map version | rx Hz]");
     int ms=atoi(argv[1]),bits=atoi(argv[2]);
     uint32_t version=argc==4?strtoul(argv[3],NULL,10):0;
@@ -70,12 +72,17 @@ int main(int argc,char **argv){
               s[127]==0x314b5354 && s[18]==version,"expected active TSK1 scan");
         close(guard);
     }else{
-        radio=lease("/run/goofy/radio.lock");
+        /* During a mixer point the ARM parent owns this lock and TX lease. */
+        if(!mix) radio=lease("/run/goofy/radio.lock");
         obs=lease("/run/maia-observation.lock");
     }
     uint32_t base=num(SYS "recording_base_address"),size=num(SYS "recording_size");
     CHECK(base==0x06000000 && size==0x08000000,"unexpected recording reservation");
-    if(!version) CHECK(num(PHY "out_altvoltage1_TX_LO_powerdown")==1 && num(PHY "in_voltage_sampling_frequency")==61440000 &&
+    if(mix) {
+        uint64_t actual=num(PHY "out_altvoltage1_TX_LO_frequency");
+        CHECK(pll>=70000000 && pll<=6000000000ULL && actual+10>=pll && actual<=pll+10,"unexpected mixer PLL");
+    }
+    if(!version) CHECK(num(PHY "out_altvoltage1_TX_LO_powerdown")== (mix?0u:1u) && num(PHY "in_voltage_sampling_frequency")==61440000 &&
           num("/sys/bus/iio/devices/iio:device1/buffer/enable")==0,"expected stopped, TX off, 61.44 MS/s");
     uint64_t lo=version?0:num(PHY "out_altvoltage0_RX_LO_frequency");
     uint64_t bw=version?0:num(PHY "in_voltage_rf_bandwidth");
@@ -130,7 +137,11 @@ int main(int argc,char **argv){
         CHECK(restored+10>=restore_hz && restored<=restore_hz+10,"restore RX readback");
         restore_hz=0;
     }
-    if(!version){close(obs);close(radio);}
+    if(mix) {
+        uint64_t actual=num(PHY "out_altvoltage1_TX_LO_frequency");
+        CHECK(actual+10>=pll && actual<=pll+10 && !num(PHY "out_altvoltage1_TX_LO_powerdown"),"lost mixer PLL");
+    }
+    if(!version){close(obs);if(radio>=0)close(radio);}
     void *data=mmap(NULL,(n+4095)&~4095u,PROT_READ,MAP_SHARED,rec,0);
     CHECK(data!=MAP_FAILED,"recording mmap");
     dprintf(1,"{\"bytes\":%zu,\"bits\":%d,\"fs\":61440000,\"center\":%"PRIu64",\"bandwidth\":%"PRIu64",\"start_command_ns\":%"PRIu64",\"finished_ns\":%"PRIu64",\"status\":%u,\"map_version\":%u,\"epochs\":[%llu,%llu,%llu,%llu]}\n",

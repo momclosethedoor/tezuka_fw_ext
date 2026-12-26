@@ -381,6 +381,10 @@ fn validate(v: &Value) -> Result<()> {
         ensure!(v["op"] == "scan" && v["planner_version"] == 2, "field_targets requires v2 scan");
         resident_field::targets(&v["field_targets"])?;
     }
+    if v.get("iq_point").is_some() {
+        ensure!(v["op"]=="scan" && v["run"]==false && v["iq_point"].is_object(),
+            "IQ target preparation requires a stopped sweep");
+    }
     if v.get("iq_only").is_some() {
         ensure!(v["iq_only"]==true && v["op"]=="scan" && v["run"]==true
             && v["planner_version"]==2 && v.get("roi").is_none() && v.get("loop").is_none()
@@ -473,6 +477,7 @@ fn validate(v: &Value) -> Result<()> {
             int(v,"next_version",1,0x7fff_fffe)?;
         }
         Some("analysis") | Some("video") => {
+            ensure!(v.get("auto_lo").is_none() || (v["op"]=="analysis" && v["auto_lo"].is_boolean()),"invalid auto_lo");
             int(v, "center_hz", 70_000_000, 18_000_000_000)?;
             int(
                 v,
@@ -641,6 +646,7 @@ async fn iq_burst(State(shared): State<Arc<Shared>>,Json(req):Json<Value>)
     if !matches!(bits,8|12) || ms==0 || ms>if bits==8 {1000} else {700} {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let mut point=Value::Null;
     let mut cmd=Command::new("/usr/libexec/zefir/obs-iq-burst");
     cmd.arg(ms.to_string()).arg(bits.to_string()).stdout(Stdio::piped());
     {
@@ -657,7 +663,16 @@ async fn iq_burst(State(shared): State<Arc<Shared>>,Json(req):Json<Value>)
                 && !shared.field_pending.load(Ordering::Acquire) => {
                 cmd.arg(q.actual["map_version"].as_u64().ok_or(StatusCode::CONFLICT)?.to_string());
             },
-            Some("band") if q.actual["running"]==false && q.actual["tx"]["on"]==false => {
+            Some("point") if q.actual["running"]==false && q.actual["tx"]["on"]==false
+                && q.actual["iq_point"].is_object() && req["target_hz"]==q.actual["iq_point"]["rf_hz"] => {
+                point=q.actual["iq_point"].clone();
+                if point["mixer"]==true {
+                    cmd.arg("mix").arg(point["rx_hz"].to_string()).arg(point["pll_hz"].to_string());
+                } else {
+                    cmd.arg("rx").arg(point["rx_hz"].to_string());
+                }
+            },
+            Some("band") if q.actual["running"]==false && q.actual["tx"]["on"]==false && q.actual["iq_point"].is_null() => {
                 if let Some(center)=req.get("center_hz") {
                     let hz=center.as_u64().filter(|v|(70_000_000..=6_000_000_000).contains(v))
                         .ok_or(StatusCode::BAD_REQUEST)?;
@@ -673,20 +688,52 @@ async fn iq_burst(State(shared): State<Arc<Shared>>,Json(req):Json<Value>)
         struct Reset;
         impl Drop for Reset {fn drop(&mut self){IQ_STREAM.store(false,Ordering::Release);}}
         let _reset=Reset;
+        // Only a previously acknowledged FIELD position can supply the LO.
+        // The helper emits its header after DDR is finished and RX is restored.
+        let mut radio=None;
+        let mut lo=tx::Carrier::default();
+        if point["mixer"]==true {
+            let activate=(||->Result<()> {
+                let lock=OpenOptions::new().write(true).open("/run/goofy/radio.lock")?;
+                ensure!(unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0,"radio busy");
+                radio=Some(lock);
+                let confirmed=lo.apply(&json!({"on":true,"frequency_hz":point["tone_hz"],
+                    "attenuation_mdb":point["attenuation_mdb"]}))?;
+                shared.inbox.lock().unwrap().actual["tx"]=confirmed;
+                Ok(())
+            })();
+            if let Err(e)=activate {
+                let _=tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                return;
+            }
+        }
+        let mut stop_lo=||->Result<()> {
+            if radio.is_some() {
+                let muted=lo.off()?;
+                shared.inbox.lock().unwrap().actual["tx"]=muted;
+                radio.take();
+            }
+            Ok(())
+        };
         if let Ok(mut child)=cmd.spawn() {
             let mut out=child.stdout.take().unwrap();
             loop {
                 let mut bytes=vec![0;131072];
                 match out.read(&mut bytes) {
                     Ok(0)=>break,
-                    Ok(n)=>{bytes.truncate(n);if tx.blocking_send(Ok(bytes)).is_err(){break;}},
+                    Ok(n)=>{
+                        if stop_lo().is_err(){break;}
+                        bytes.truncate(n);
+                        if tx.blocking_send(Ok(bytes)).is_err(){break;}
+                    },
                     Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
                     Err(_)=>break,
                 }
             }
             drop(out);
-            if child.wait().is_ok_and(|s|s.success()){return;}
+            if child.wait().is_ok_and(|s|s.success()) && stop_lo().is_ok(){return;}
         }
+        let _=stop_lo();
         let _=tx.blocking_send(Err(std::io::Error::other("IQ capture rejected or incomplete")));
     });
     Ok(axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
@@ -1707,8 +1754,11 @@ fn tune(state: &mut Value) -> Result<()> {
     let (offset, side) = mixer_transform(&state["route"], state["tx"]["frequency_hz"].as_i64().unwrap_or(0));
     let to_if = |rf: u64| (rf as i64 - offset) * side;
     let intermediate = to_if(center);
-    let a = to_if(center - width / 2);
-    let b = to_if(center + width.div_ceil(2));
+    let [bottom,top]=if !video && settings["auto_lo"]==true {generated::scan_rf_bounds()?} else {[0,u64::MAX]};
+    let low_rf=(center-width/2).max(bottom);
+    let high_rf=(center+width.div_ceil(2)).min(top);
+    let a = to_if(low_rf);
+    let b = to_if(high_rf);
     ensure!(
         a.min(b) >= 70_000_000 && a.max(b) <= 6_000_000_000,
         "selected RF interval not covered"
@@ -1736,10 +1786,25 @@ fn tune(state: &mut Value) -> Result<()> {
             let b = offset + side * high;
             json!([a.min(b).max(70_000_000), a.max(b)])
         } else {
-            json!([center-width/2,center+width.div_ceil(2)])
+            json!([low_rf,high_rf])
         };
         state["spectrum"] = json!({"rf_ranges":[edges],
             "positions":[{"rx_lo_hz":lo,"rf_center_hz":offset+side*lo as i64,"side_sign":side,"mixer":mixer}]});
+        if !video {
+            let tx_on=state["tx"]["on"]==true;
+            let mult=state["route"]["multiplier"].as_i64().unwrap_or(1);
+            let pll=state["tx"]["pll_hz"].as_i64().filter(|_|tx_on);
+            let antenna=state["route"]["antenna"].clone();
+            state["spectrum"]["tx_attenuation_mdb"]=state["tx"]["attenuation_mdb"].clone();
+            let position=&mut state["spectrum"]["positions"][0];
+            position["rf_ranges"]=json!([edges]);
+            position["antenna"]=antenna;
+            position["mixer_lo_hz"]=json!(if mixer {pll.map(|v|mult*(v+960_000)).unwrap_or(offset)}else{0});
+            position["tx_recall_pll_hz"]=json!(pll);
+            position["tx_pll_hz"]=json!(pll);
+            position["tx_tone_hz"]=json!(pll.map(|v|v+960_000));
+            generated::products::annotate(&mut state["spectrum"],mult)?;
+        }
     }
     Ok(())
 }
@@ -2197,6 +2262,7 @@ fn worker(
         pending["failed_plan"] = Value::Null;
         pending["field_watch"] = Value::Null;
         pending["hot_field"] = json!(false);
+        pending["iq_point"]=Value::Null;
         let (radio_lock, lock_error) = if manual && pending["xtg1_wait_ticks"].is_number()
             && (matches!(op,"antennas"|"catalog_boot"|"restore_hardware_profile"|"calibrate_fastlock"|"calibrate_defaults"
                 |"import_fastlock_bank"|"use_factory_fastlock"
@@ -2417,6 +2483,54 @@ fn worker(
                         }
                     }
                     if op == "scan" {
+                        if let Some(point)=request.get("iq_point").cloned() {
+                            ensure!(manual && c.external_mixer.is_none() && matches!(before["mode"].as_str(),Some("scan"|"analysis"))
+                                && before["generation"]==point["source_generation"]
+                                && before["map_version"]==point["map_version"],"stale IQ point");
+                            let i=int(&point,"position",0,65535)? as usize;
+                            let visit=&before["spectrum"]["positions"][i];
+                            let rf=if before["mode"]=="analysis" {
+                                ensure!(i==0 && before["analysis"]["auto_lo"]==true,"automatic analysis only");
+                                int(&before["analysis"],"center_hz",70_000_000,18_000_000_000)?
+                            } else {
+                                let assignment=before["field_watch"]["assignments"].as_array()
+                                    .and_then(|v|v.iter().find(|t| t["position"]==point["position"]
+                                        && t["target_id"]==point["target_id"] && t["generation"]==point["generation"]))
+                                    .context("missing FIELD assignment for IQ")?;
+                                int(assignment,"target_hz",70_000_000,18_000_000_000)?
+                            };
+                            let antenna=int(visit,"antenna",0,7)? as u32;
+                            let mixer=visit["mixer"]==true;
+                            let mut capture=json!({"rf_hz":rf,"rx_hz":rf,"side":1,"mixer":mixer,
+                                "antenna":antenna,"position":i});
+                            if mixer {
+                                let lo=int(visit,"mixer_lo_hz",1,18_000_000_000)?;
+                                let pll=int(visit,"tx_pll_hz",70_000_000,6_000_000_000)?;
+                                let tone=int(visit,"tx_tone_hz",1,6_000_000_000)?;
+                                let side=visit["side_sign"].as_i64().unwrap_or(0);
+                                let intermediate=(rf as i64-lo as i64)*side;
+                                ensure!(matches!(side,1|-1) && (70_000_000..=6_000_000_000).contains(&intermediate)
+                                    && tone==pll+FS/64 && (lo==tone || lo==2*tone),"invalid mixer point");
+                                capture["rx_hz"]=json!(intermediate);
+                                capture["side"]=json!(side);
+                                capture["lo_hz"]=json!(lo);
+                                capture["pll_hz"]=json!(pll);
+                                capture["tone_hz"]=json!(tone);
+                                capture["attenuation_mdb"]=json!(int(&before["spectrum"],"tx_attenuation_mdb",0,89750)?);
+                            }
+                            let mut socket=None;
+                            let deadline=Instant::now()+Duration::from_secs(3);
+                            while acknowledge(&mut socket,&c,&shared,generation,generation as u32,0,
+                                    before["map_version"].as_u64().unwrap_or(0) as u32,0,antenna,
+                                    if mixer {"manual_mixer"} else {"manual_direct"})
+                                    .map_err(|e|anyhow!(e))?.is_none() {
+                                ensure!(Instant::now()<deadline && !shared.switch.load(Ordering::Acquire)
+                                    && !shared.shutdown.load(Ordering::Acquire),"IQ route not confirmed");
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            pending["iq_point"]=capture;
+                            request.as_object_mut().unwrap().remove("iq_point");
+                        }
                         pending["video"] = Value::Null;
                         pending["return_mode"] = Value::Null;
                         if request.get("view_egress").is_none() && let Some(saved) = pending["scan"].get("view_egress") {
@@ -2533,6 +2647,32 @@ fn worker(
             };
             if pending["mode"] == "scan" {
                 pending["map_version"] = json!((generation % 0x7fff_fffd) + 1);
+            }
+            if op=="analysis" && pending["analysis"]["auto_lo"]==true {
+                ensure!(manual && c.external_mixer.is_none(),"automatic analysis route unavailable");
+                let route=generated::products::analysis(&pending)?;
+                let mixer=route["kind"]=="mixer";
+                let frequency=route["pll_hz"].as_u64().unwrap_or(0)+FS/64;
+                let attenuation=pending["scan"]["tx_attenuation_mdb"].as_u64().unwrap_or(30_000);
+                let keep=mixer && carrier.on() && pending["route"]==route
+                    && pending["tx"]["frequency_hz"].as_u64().is_some_and(|f| f.abs_diff(frequency)<=10);
+                if carrier.on() && !keep {pending["tx"]=carrier.off()?;}
+                let mut socket=None;
+                let deadline=Instant::now()+Duration::from_secs(3);
+                while acknowledge(&mut socket,&c,&shared,generation,generation as u32,0,
+                        pending["map_version"].as_u64().unwrap_or(0) as u32,0,route["antenna"].as_u64().unwrap() as u32,
+                        if mixer {"manual_mixer"} else {"manual_direct"}).map_err(|e|anyhow!(e))?.is_none() {
+                    ensure!(Instant::now()<deadline && !shared.switch.load(Ordering::Acquire)
+                        && !shared.shutdown.load(Ordering::Acquire),"analysis route not confirmed");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if mixer {
+                    pending["tx"]=if keep {carrier.verify()?} else {
+                        carrier.apply(&json!({"on":true,"frequency_hz":frequency,"attenuation_mdb":attenuation}))?
+                    };
+                }
+                pending["route"]=route.clone();
+                pending["analysis_route"]=route;
             }
             let mode = pending["mode"].as_str().unwrap().to_owned();
             pending["k"] = if mode == "video" {
@@ -3661,6 +3801,8 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["field_point_focus"] = json!(c.resident_field.is_some());
     capabilities["iq_burst"]=json!([8,12]);
     capabilities["iq_exclusive"]=capabilities["task_map"].clone();
+    capabilities["iq_point"]=json!(manual && c.external_mixer.is_none());
+    capabilities["analysis_auto_lo"]=json!(manual && c.external_mixer.is_none());
     capabilities["field_profiles"]=json!(["full","color","luma"]);
     capabilities["weak_sync_marks"]=json!(regs.read(0x3b4)==0x314b5354);
     capabilities["field_target_limit"] = json!(resident_field::TARGET_LIMIT);

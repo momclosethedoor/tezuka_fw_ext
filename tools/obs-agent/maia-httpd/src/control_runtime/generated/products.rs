@@ -224,7 +224,56 @@ pub(in super::super) fn optimize(tiles:&mut [Tile], state:&Value) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn annotate(desc:&mut Value, mult:i64) -> Result<()> {
+// Static analysis uses the same fifth-order model as a scan visit, but no
+// slot budget. Score the actual displayed interval and the selected antenna.
+pub(in super::super) fn analysis(state:&Value) -> Result<Value> {
+    let (threshold,mult)=environment()?;
+    let [bottom,top]=scan_rf_bounds()?;
+    let center=int(&state["analysis"],"center_hz",bottom,top)?;
+    let span=int(&state["analysis"],"width_hz",120_000,56_000_000)?;
+    let a=(center-span/2).max(bottom);
+    let b=(center+span.div_ceil(2)).min(top);
+    let bands=parse_antenna_bands(&state["scan"]["antenna_bands"])?;
+    if b<=threshold && b<=6_000_000_000
+        && let Some((&antenna,_))=bands.iter().find(|(_,v)|v.iter().any(|r|r[0]<=a && b<=r[1])) {
+        return Ok(json!({"kind":"direct","antenna":antenna,"side":1,"multiplier":1}));
+    }
+    let [low,high]=mixer_limits(&state["scan"])?;
+    let [min,max]=mixer_if(state)?;
+    let windows=[[a as i64,b as i64]];
+    let coeff=coefficients(mult);
+    let mut best=None;
+    let mut found=0u32;
+    for (&antenna,input) in &bands {
+        if !input.iter().any(|r|r[0]<=a && b<=r[1]) {continue;}
+        for side in [1i64,-1] {
+            let (left,right)=if side>0 {(b as i64-max,a as i64-min)}else{(b as i64+min,a as i64+max)};
+            let lo=low.max((left+mixer_math::READBACK_MARGIN+mult-1).div_euclid(mult)-OFFSET);
+            let hi=high.min((right-mixer_math::READBACK_MARGIN).div_euclid(mult)-OFFSET);
+            if lo>hi {continue;}
+            for pll in (lo..hi).step_by(2_000_000).chain(std::iter::once(hi)) {
+                let tone=pll+OFFSET;
+                let l=mult*tone;
+                let x=(a as i64-l)*side;
+                let y=(b as i64-l)*side;
+                if x.min(y)<=tone+PILOT && x.max(y)>=tone-PILOT {continue;}
+                let rx=(center as i64-l)*side;
+                let route=Route{rx,pll,lo:l,side};
+                let (image,external)=route.external(&windows,input,mult);
+                let own=width(&route.own(&coeff,&windows,60_000));
+                let cost=own*1024+image*16+external/16;
+                let candidate=(cost,own,image,antenna,pll,side);
+                found+=1;
+                if best.is_none_or(|old|candidate<old){best=Some(candidate);}
+            }
+        }
+    }
+    let (_,own,image,antenna,pll,side)=best.context("No analysis LO covers the selected antenna, IF and PLL limits")?;
+    Ok(json!({"kind":"mixer","antenna":antenna,"side":side,"multiplier":mult,
+        "pll_hz":pll,"lo_hz":mult*(pll+OFFSET),"candidates":found,"image_hz":image,"mask_hz":own}))
+}
+
+pub(in super::super) fn annotate(desc:&mut Value, mult:i64) -> Result<()> {
     let coeff=coefficients(mult);
     let positions=desc["positions"].as_array_mut().context("missing map positions")?;
     let plls:Vec<_>=positions.iter().map(|p|p["tx_recall_pll_hz"].as_i64().unwrap_or(0)).collect();
@@ -252,6 +301,26 @@ pub(super) fn annotate(desc:&mut Value, mult:i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_analysis_uses_full_if_and_current_antenna() -> Result<()> {
+        let mut state=json!({"analysis":{"center_hz":2510000000u64,"width_hz":48000000},
+            "hardware_profile":{"mixer_if_range_hz":[70000000,4000000000u64]},
+            "scan":{"antenna_bands":{"0":[[70000000,6000000000u64]],"1":[[5000000000u64,12000000000u64]]},
+                "mixer":{"pll_range_hz":[2250000000u64,4500000000u64]}}});
+        assert_eq!(analysis(&state)?["kind"],"direct");
+        for rf in [6000000000i64,7500000000,9900000000,12000000000] {
+            state["analysis"]["center_hz"]=json!(rf);
+            let plan=analysis(&state)?;
+            assert_eq!(plan["antenna"],1);
+            let lo=plan["lo_hz"].as_i64().unwrap();
+            let side=plan["side"].as_i64().unwrap();
+            for f in [rf-24000000,(rf+24000000).min(12000000000)] {
+                assert!((70000000..=4000000000i64).contains(&((f-lo)*side)));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn products_full_grid() -> Result<()> {
