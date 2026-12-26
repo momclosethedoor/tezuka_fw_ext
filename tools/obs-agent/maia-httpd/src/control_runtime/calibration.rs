@@ -450,6 +450,20 @@ impl Cache {
 
     fn tiles(&self, pending: &Value) -> Result<Vec<generated::Tile>> {
         if let Some(optimized) = &self.optimized {
+            // Opt-in RAM bench only. Translate a single direct scan grid by
+            // moving its endpoints, keeping the channel and DDC target fixed.
+            if std::env::var_os("GOOFY_FIELD_GRID_BENCH").is_some()
+                && self.selected_lo.is_none() && pending["alternative"].is_null()
+                && pending["scan"]["next_ranges"].is_null()
+                && pending["scan"]["ranges"].as_array().is_some_and(|rs|
+                    rs.len()==1 && rs[0]["path"]=="direct" && rs[0]["enabled"]==true
+                    && rs[0]["tx_slot"].is_null() && rs[0]["hi_hz"].as_u64().is_some_and(|hi|
+                        hi<=6_000_000_000 && rs[0]["lo_hz"].as_u64().is_some_and(|lo|
+                            (300_000_000..=600_000_000).contains(&hi.saturating_sub(lo))))) {
+                let rows=generated::tiles(pending)?;
+                ensure!(rows.iter().all(|r|r.tx.is_none()),"FIELD grid experiment requires direct RX");
+                return Ok(rows);
+            }
             let mut visits = optimized.compile(pending,self.selected_lo,&self.rx)?;
             // NEXT shares a physical TX bank with the current page. Leave
             // paired pages and explicitly selected LO windows pinned.

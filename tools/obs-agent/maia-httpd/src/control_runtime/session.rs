@@ -231,6 +231,8 @@ async fn receive(socket: &mut TcpStream, buffer: &mut BytesMut) -> Option<(u64, 
 async fn run(socket: &mut TcpStream, shared: &Arc<Shared>, serial: u64) {
     let mut routes = shared.transport.route.subscribe();
     let mut field_done=shared.field_done.subscribe();
+    let mut events=field_done.clone();
+    let mut push_id:Option<Value>=None;
     let mut waiting:Option<(u64,Option<String>,tokio::time::Instant)>=None;
     routes.mark_changed();
     let mut lease = None;
@@ -239,6 +241,24 @@ async fn run(socket: &mut TcpStream, shared: &Arc<Shared>, serial: u64) {
     loop {
         let deadline=waiting.as_ref().map(|(_,_,until)|*until);
         let outgoing = tokio::select! {
+            // A request opting into FIELD events gets one terminal delta on
+            // this connection, after the accepted response. No status clone.
+            changed = events.changed(), if push_id.is_some() && deadline.is_none() => {
+                if changed.is_err() { break; }
+                let id=push_id.take().unwrap();
+                let q=shared.inbox.lock().unwrap();
+                let a=&q.actual;
+                let applied=q.applied_id==id;
+                if !applied && q.failed_id!=id {
+                    push_id=Some(id);
+                    continue;
+                }
+                json!({"op":"field","id":id,"applied":applied,
+                    "boot":a["boot"],"generation":a["generation"],"run":a["dma_run"],
+                    "map_version":a["map_version"],"watch":a["field_watch"],
+                    "targets":a["scan"]["field_targets"],"error":q.error,
+                    "command_timing":q.command_timing,"clock_ns":q.receipt_ns.to_string()})
+            }
             // Only defer the matching status reply. Route acknowledgements,
             // leases and preemptive STOP remain live on the same connection.
             _ = async {
@@ -306,11 +326,18 @@ async fn run(socket: &mut TcpStream, shared: &Arc<Shared>, serial: u64) {
                     Some("command") => {
                         let Some(id) = request["id"].as_u64() else { break };
                         waiting=None;
+                        let push=request["field_events"]==true;
+                        if push && push_id.is_none() { events.borrow_and_update(); }
                         let mut request = request;
                         let (code, Json(mut body)) = submit(State(shared.clone()), Json(request["body"].take())).await;
                         if body["field_next"]==true {
                             body["arm_submit_us"]=json!((clock_ns().saturating_sub(received_ns))/1000);
-                            body["field_receipt"]=json!(true);
+                            if push {
+                                push_id=Some(body["accepted_id"].clone());
+                                body["field_events"]=json!(true);
+                            } else {
+                                body["field_receipt"]=json!(true);
+                            }
                         }
                         json!({"op":"response", "id":id, "status":code.as_u16(), "body":body})
                     }

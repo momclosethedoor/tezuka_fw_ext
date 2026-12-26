@@ -485,7 +485,10 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
     }
     return 20;
 }
-static int report(const struct observation *o, const struct watch_table *wat,
+/* The existing receipt pipe is best effort. Never stall IIO on telemetry. */
+static bool receipt_pipe;
+static unsigned receipt_drops;
+static int report(const struct field_picture *p,const struct observation *o, const struct watch_table *wat,
                   enum preview_result status, size_t bytes, bool send_enabled, double receipt_time)
 {
     struct watch_target task={0};
@@ -503,6 +506,22 @@ static int report(const struct observation *o, const struct watch_table *wat,
         (unsigned long long)task.generation,(unsigned long long)task.hz,
         o->first,o->end,(unsigned)status,bytes,receipt_time,ready);
     if(count<0 || (size_t)count>=sizeof metadata) return -1;
+    if(receipt_pipe) {
+        bool seen=picture_matches(p,o);
+        const struct visit_pal *s=p->selected_ntsc?&p->alternate:&p->sync;
+        int n=snprintf(metadata+count-1,sizeof metadata-count+1,
+            ",\"focus_expired\":%u,\"bad_marker\":%u,\"rows\":[%u,%u],\"depth\":[%u,%u],"
+            "\"hint\":[%u,%u],\"marks\":[%u,%u],\"anchored\":%u,\"profile\":%u,\"drops\":%u}\n",
+            (unsigned)o->focus_expired,(unsigned)(seen && p->sync.rejected),
+            seen?p->sync.rows:0, seen?p->alternate.rows:0,
+            seen?p->sync.depth:0, seen?p->alternate.depth:0,
+            seen?p->sync.hint_depth:0, seen?p->alternate.hint_depth:0,
+            seen?p->sync.mark_run:0, seen?p->alternate.mark_run:0,
+            (unsigned)(seen && s->anchored),(unsigned)(seen && p->profile_only),receipt_drops);
+        if(n<=0 || (size_t)n>=sizeof metadata-count+1 ||
+           write(STDOUT_FILENO,metadata,(size_t)(count-1+n))!=(ssize_t)(count-1+n)) ++receipt_drops;
+        return !known;
+    }
 #ifdef OBS_SCAN_STREAM_BENCH
     if (!send_enabled || getenv("OBS_FFM1_TRACE")) {
         if (puts(metadata)<0) return -1;
@@ -514,6 +533,11 @@ static int report(const struct observation *o, const struct watch_table *wat,
 
 int main(int argc,char **argv)
 {
+    if(getenv("OBS_RECEIPT_PIPE")) {
+        int flags=fcntl(STDOUT_FILENO,F_GETFL);
+        receipt_pipe=flags>=0 && fcntl(STDOUT_FILENO,F_SETFL,flags|O_NONBLOCK)==0;
+        signal(SIGPIPE,SIG_IGN);
+    }
     if(argc!=3) { fprintf(stderr,"usage: obs-ffm1-iio WAT1-version-directory timeout-ms\n");return 2; }
     char *endptr;
     unsigned long ms=strtoul(argv[2],&endptr,10);
@@ -721,10 +745,10 @@ int main(int argc,char **argv)
             picture_bytes+=extent;
             if(picture_matches(&picture,&obs)) {
                 if(terminal_status==PREVIEW_READY) picture_result(&picture,extent);
-                picture.active=false;
             }
-            if(report(&obs,&wat,terminal_status,extent,send_enabled,receipt_time) ||
+            if(report(&picture,&obs,&wat,terminal_status,extent,send_enabled,receipt_time) ||
                terminal_status!=PREVIEW_READY) failed=1;
+            if(picture_matches(&picture,&obs)) picture.active=false;
             last_terminal=obs.epoch;
             pending=0;
         }

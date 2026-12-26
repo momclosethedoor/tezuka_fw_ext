@@ -97,7 +97,7 @@ fn parse_antenna_bands(source: &Value) -> Result<AntennaBands> {
     let mut bands: AntennaBands = serde_json::from_value(source.clone())?;
     ensure!(
         !bands.is_empty() && bands.len() <= 8,
-        "antenna_bands must specify 1…8 antennas"
+        "antenna_bands must specify 1РІР‚В¦8 antennas"
     );
     for (&antenna, intervals) in &mut bands {
         ensure!(
@@ -2957,7 +2957,7 @@ fn worker(
                     generation:next_gen,version,sweep:s,anchor:&next_anchor,started:&next_started,
                 }),
                 check: &|| {
-                    if let Some(note)=resident.borrow_mut().as_mut().and_then(|session| session.health_note(&regs)) {
+                    if let Some(note)=resident.borrow_mut().as_mut().and_then(|session| session.health_note(&regs,&shared)) {
                         actual.borrow_mut()["field_watch"]["error"]=json!(&note);
                         shared.inbox.lock().unwrap().actual["field_watch"]["error"]=json!(note);
                     }
@@ -3550,6 +3550,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "tx_model_pll_hz":[2250000000u64,2490000000u64]}});
     capabilities["detector_overview"]=json!(obn5 && c.roi.is_some());
     capabilities["single_view"]=json!(obn5 && c.roi.is_some());
+    capabilities["field_events"]=json!(true);
     capabilities["field_next"]=json!(guard_info[127]==0x314e4648 && c.resident_field.is_some());
     capabilities["video_rx_gain"] = json!(true);
     capabilities["control_tcp_port"] = json!(control_port);

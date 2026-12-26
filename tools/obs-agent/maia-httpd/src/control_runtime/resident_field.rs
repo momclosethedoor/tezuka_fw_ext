@@ -4,6 +4,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -99,9 +101,16 @@ impl Placement {
     fn choose(positions: &[Visit], targets: &[Target]) -> Vec<(usize,&'static str,usize,i64)> {
         let mut choices=Vec::with_capacity(targets.len()*2);
         let mut occupied = BTreeSet::new();
-        for (i,target) in targets.iter().enumerate() {
-            let hz = target.lo_hz + (target.hi_hz - target.lo_hz)/2;
-            for phase in ["A", "B"] {
+        // Each sweep is independent. Give a target with just one usable
+        // position priority over a neighbour in an overlapping pair.
+        for phase in ["A","B"] {
+            let mut jobs:Vec<_>=targets.iter().enumerate().map(|(i,target)|{
+                let hz=target.lo_hz+(target.hi_hz-target.lo_hz)/2;
+                let slots=positions.iter().filter(|r|r.phase==phase && viewing_margin(r,hz).is_some()).count();
+                (slots,i,hz)
+            }).collect();
+            jobs.sort_unstable();
+            for (_,i,hz) in jobs {
                 let Some((_, _, _, index, offset)) = positions.iter().filter_map(|row| {
                     let index=row.index;
                     if row.phase!=phase || occupied.contains(&index) { return None; }
@@ -113,6 +122,7 @@ impl Placement {
                 choices.push((i,phase,index,offset));
             }
         }
+        choices.sort_by_key(|c|(c.0,c.1));
         choices
     }
 }
@@ -165,6 +175,9 @@ impl Plan {
                 assignments.push(json!({"target_id":target.target_id,"lo_hz":target.lo_hz,
                     "hi_hz":target.hi_hz,"target_hz":hz,"position":index,"phase":phase,
                     "nco":nco,"generation":target.generation,"focus_ms":target.focus_ms,
+                    "offset_hz":offset,"rx_lo_hz":positions[index]["rx_lo_hz"],
+                    "view_margin_hz":layout.iter().find(|r|r.index==index)
+                        .and_then(|r|viewing_margin(r,hz)).map(|(_,m)|m),
                     "view_width_hz":2 * WATCH_HALF_HZ}));
         }
         put(&mut table,24,assignments.len() as u32);
@@ -209,7 +222,6 @@ impl HotPage {
     }
     fn stage(&self,fd:&std::fs::File,dir:&Path,state:&Value,cmd:&Value,
              placement:Option<Placement>)->Result<(u32,Value,Instant)> {
-        use std::os::fd::AsRawFd;
         let version=self.version+1;
         ensure!(version<=0x7fff_fffe,"FIELD version exhausted");
         let targets=targets(&cmd["field_targets"])?;
@@ -249,6 +261,16 @@ impl HotPage {
             shared.field_pending.store(false,std::sync::atomic::Ordering::Release);
             self.version=*version;
             summary["epoch"]=json!(anchor);
+            // Keep individual A/B history when another target is added.
+            if let (Some(old),Some(new))=(q.actual["field_watch"]["assignments"].as_array(),
+                summary["assignments"].as_array_mut()) {
+                for row in new {
+                    if let Some(prev)=old.iter().find(|a|a["generation"]==row["generation"] &&
+                        a["position"]==row["position"] && a["target_hz"]==row["target_hz"]) {
+                        row["stats"]=prev["stats"].clone();
+                    }
+                }
+            }
             state["field_watch"]=summary.take();
             state["spectrum"]["field_version"]=json!(self.version);
             state["scan"]["field_targets"]=request["field_targets"].clone();
@@ -286,7 +308,30 @@ impl HotPage {
     }
 }
 
+// Only count terminal receipts matching this physical assignment. In
+// particular, an empty visit is not a lost network packet.
+fn count_visit(watch:&mut Value, r:Value) {
+    if watch["version"]!=r["version"] || r["kind"]!="field" {return;}
+    let Some(rows)=watch["assignments"].as_array_mut() else{return};
+    let Some(row)=rows.iter_mut().find(|a| a["position"]==r["position"] &&
+        a["generation"]==r["generation"] && a["target_hz"]==r["target_hz"]) else{return};
+    let stats=&mut row["stats"];
+    if stats.is_null(){*stats=json!({"visits":0,"native":0,"recovered":0,"empty":0,"errors":0,
+        "focus_expired":0,"not_started":0,"rejected":0,"last":null});}
+    if stats["last"]["epoch"].as_u64().is_some_and(|last|last>=r["epoch"].as_u64().unwrap_or(0)){return;}
+    let outcome=if r["payload_status"]!=0 {"errors"}
+        else if r["consumed_field_bytes"]==0 {"empty"}
+        else if r["outcome"]==1 {"native"} else {"recovered"};
+    for (name,yes) in [("visits",true),(outcome,true),("focus_expired",r["focus_expired"]==1),
+        ("rejected",r["bad_marker"]==1),("not_started",r["started"]==0)] {
+        if yes {stats[name]=json!(stats[name].as_u64().unwrap_or(0)+1);}
+    }
+    stats["last"]=r;
+}
+
 pub(super) struct Session {
+    buffer:Vec<u8>,
+    last_drain:Instant,
     child: Child,
     reported_exit: bool,
     reported_source_loss: bool,
@@ -309,10 +354,22 @@ impl Session {
         }
         #[cfg(feature="scan-stream-bench")]
         if std::env::var_os("OBS_FFM1_TRACE").is_some() { command.env("OBS_FFM1_TRACE","1"); }
+        let trace=cfg!(feature="scan-stream-bench") && std::env::var_os("OBS_FFM1_TRACE").is_some();
+        if trace {
+            command.stdout(File::create(directory.join("receipts.jsonl"))?);
+        } else {
+            command.env("OBS_RECEIPT_PIPE","1").stdout(Stdio::piped());
+        }
         let mut child=command
-            .stdin(Stdio::null()).stdout(File::create(directory.join("receipts.jsonl"))?)
+            .stdin(Stdio::null())
             .stderr(File::create(&log)?).spawn()?;
         let ready=(|| {
+            if let Some(pipe)=&child.stdout {
+                let fd=pipe.as_raw_fd();
+                let flags=unsafe{libc::fcntl(fd,libc::F_GETFL)};
+                ensure!(flags>=0 && unsafe{libc::fcntl(fd,libc::F_SETFL,flags|libc::O_NONBLOCK)}>=0,
+                    "FIELD nonblocking receipt pipe");
+            }
             let start=Instant::now();
             loop {
                 ensure!(child.try_wait()?.is_none(), "FFM1 collector exited before SESSION (see collector.log)");
@@ -326,10 +383,31 @@ impl Session {
             let _=terminate(&mut child,Duration::from_millis(1500));
             return Err(error);
         }
-        Ok(Self{child,reported_exit:false,reported_source_loss:false})
+        Ok(Self{child,buffer:Vec::new(),last_drain:Instant::now(),reported_exit:false,reported_source_loss:false})
     }
 
-    pub(super) fn health_note(&mut self, regs: &Registers) -> Option<String> {
+    fn drain(&mut self,shared:&super::Shared) {
+        let Some(pipe)=&mut self.child.stdout else{return};
+        if self.last_drain.elapsed()<Duration::from_millis(25){return;}
+        self.last_drain=Instant::now();
+        let mut bytes=[0u8;8192];
+        let Ok(n)=pipe.read(&mut bytes) else{return};
+        if n==0 {return;}
+        self.buffer.extend_from_slice(&bytes[..n]);
+        let Some(last)=self.buffer.iter().rposition(|b|*b==b'\n') else{
+            if self.buffer.len()>4096 {self.buffer.clear();}
+            return;
+        };
+        for line in self.buffer[..last].split(|b|*b==b'\n') {
+            if let Ok(r)=serde_json::from_slice::<Value>(line) {
+                count_visit(&mut shared.inbox.lock().unwrap().actual["field_watch"],r);
+            }
+        }
+        self.buffer.drain(..=last);
+    }
+
+    pub(super) fn health_note(&mut self, regs: &Registers, shared:&super::Shared) -> Option<String> {
+        self.drain(shared);
         if self.reported_exit { return None; }
         let note=match self.child.try_wait() {
             Ok(None) if !self.reported_source_loss && regs.read(FFM1_SESSION)==0 => {
