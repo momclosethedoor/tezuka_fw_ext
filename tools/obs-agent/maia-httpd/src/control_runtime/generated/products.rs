@@ -5,6 +5,10 @@ use std::collections::BTreeSet;
 const MHZ: i64 = 1_000_000;
 const MIN_SEPARATION: i64 = 10 * MHZ; // external LO, 20 MHz mirror displacement
 const PILOT: i64 = 35_520_000;
+// RF order and RX folding are independent. An odd RX response at 3,7,...
+// observed on the inverted branch is displayed at 4*RX-X, 8*RX-X, ...
+const RX_FOLDS: [i64;4] = [4,8,12,16];
+const GUARD: i64 = 60_000;
 type Span = [i64;2];
 
 fn merge(mut spans: Vec<Span>) -> Vec<Span> {
@@ -44,7 +48,32 @@ fn coefficients(mult: i64) -> Vec<[i64;3]> {
             }
         }
     }
+    // Include oscillator-only lines of the folded receiver too. The image
+    // reflection below is applied after computing the physical IF.
+    for r in RX_FOLDS {
+        for g in [-mult,-1,0,1,mult] {
+            set.insert([r,g,g]);
+        }
+    }
     set.into_iter().collect()
+}
+
+// Compact shared basis for the source-dependent part of the map. A row
+// [m,r,k] means P=abs(m*X+r*RX+k*G), RF=L+side*P. The host clips to the
+// actual calibrated lobes of each visit. No signal-dependent static holes.
+fn source_terms(mult:i64) -> Vec<[i64;3]> {
+    let mut terms=BTreeSet::new();
+    for m in 1..=5 {
+        for k in -8.max(5*mult)..=8.max(5*mult) {
+            if k.abs()<=8 || k%mult==0 {terms.insert([m,0,k]);}
+        }
+    }
+    for r in RX_FOLDS {
+        for k in [-mult,-1,0,1,mult] {
+            terms.insert([1,-r,k]);
+        }
+    }
+    terms.into_iter().collect()
 }
 
 #[derive(Clone,Copy)]
@@ -109,6 +138,22 @@ impl Route {
                 }
             }
         }
+        // A signal on the direct input can also leak into the IF chain,
+        // even if the selected mixer antenna excludes it. Rank the widths
+        // of the inverse source windows, not the current RF environment.
+        // The unshifted IF leakage itself is unavoidable over 70..4000 MHz.
+        let tone=self.pll+OFFSET;
+        for (bias,weight) in [(tone,16),(-tone,16),(4*self.rx,12),(8*self.rx,6),
+                              (12*self.rx,3),(16*self.rx,2)] {
+            for &[a,b] in spans {
+                let i=self.side*(a-self.lo);
+                let j=self.side*(b-self.lo);
+                let (l,h)=(i.min(j),i.max(j));
+                for source in [[bias-h,bias-l],[bias+l,bias+h]] {
+                    risk+=weight*overlap(source,[70*MHZ,6000*MHZ]);
+                }
+            }
+        }
         (image,risk)
     }
 }
@@ -163,7 +208,7 @@ pub(in super::super) fn optimize(tiles:&mut [Tile], state:&Value) -> Result<()> 
             for &pll in &pool {
                 let Some(route)=retune(tile,&windows[i],pll,mult) else {continue};
                 let (image,ext)=route.external(&windows[i],input,mult);
-                let own=width(&route.own(&coeff,&windows[i],60_000));
+                let own=width(&route.own(&coeff,&windows[i],GUARD));
                 // Geometry weights, not attenuation estimates. Independent
                 // coverage is ranked separately from this per-visit score.
                 let cost=own*1024+image*16+ext/16;
@@ -193,33 +238,78 @@ pub(in super::super) fn optimize(tiles:&mut [Tile], state:&Value) -> Result<()> 
         let Some((idx,_))=gain.iter().enumerate().filter(|(_,g)|**g>0).max_by_key(|(_,g)|**g) else {break};
         bank.insert(pool[idx]);
     }
-    let mut previous=None;
-    for i in 0..tiles.len() {
-        if tiles[i].tx.is_none() {continue;}
-        let offset=tiles[i].grid.is_some_and(|(phase,_)|phase=="offset");
-        let mut peers=Vec::new();
-        if offset {
-            for (j,other) in tiles[..i].iter().enumerate() {
-                if !other.grid.is_some_and(|(phase,_)|phase=="main") {continue;}
-                if let Some(t)=other.tx {
-                    let shared=windows[i].iter().flat_map(|&f| windows[j].iter().map(move |&s|overlap(f,s))).sum::<i64>();
-                    if shared>0 {peers.push((t.mixer_lo,shared));}
+    // The exported mask includes two visits after a TX change. A choice at
+    // i therefore affects i, i+1, i+2, including the wrap from B back to A.
+    // Keep the receiver's centre fixed, and never enable TX on a direct row.
+    let mut routes=tiles.iter().map(|t| Route{
+        rx:t.rx as i64,pll:t.recall_pll().unwrap_or(0),
+        lo:t.tx.map_or(0,|t|t.mixer_lo),side:t.tx.map_or(1,|t|t.side)
+    }).collect::<Vec<_>>();
+    let n=routes.len();
+    let mut peers=vec![Vec::new();n];
+    for i in 0..n {
+        if tiles[i].tx.is_none() {
+            if routes[i].pll!=0 && !tiles[i].transition_only {
+                for &pll in &bank {
+                    options[i].push(Choice{route:Route{pll,..routes[i]},cost:0});
                 }
             }
+            continue;
         }
-        let best=options[i].iter().filter(|c|bank.contains(&c.route.pll)).min_by_key(|c|{
-            let duplicate=peers.iter().filter(|(l,_)|(*l-c.route.lo).abs()<MIN_SEPARATION)
-                .map(|&(_,w)|w).sum::<i64>();
-            (duplicate,c.cost+if previous==Some(c.route.pll) {0} else {MHZ},c.route.pll!=tiles[i].tx.unwrap().pll)
-        });
-        if let Some(c)=best {
-            let Route{rx,pll,lo,side}=c.route;
-            let mut if_edges=tiles[i].rf.map(|f|side*(f as i64-lo));
-            if_edges.sort_unstable();
-            tiles[i].rx=rx as u64;
-            tiles[i].tx=Some(Tuning{pll,mixer_lo:lo,side,if_edges});
-            previous=Some(pll);
+        for j in 0..i {
+            if tiles[j].tx.is_none() || tiles[i].grid.map(|g|g.0)==tiles[j].grid.map(|g|g.0) {continue;}
+            let w=windows[i].iter().flat_map(|&f|windows[j].iter().map(move |&s|overlap(f,s))).sum::<i64>();
+            if w>0 {peers[i].push((j,w));peers[j].push((i,w));}
         }
+    }
+    // Cache the small set of oscillator/visit combinations used while
+    // evaluating neighbours. Preserve coverage before ranking any risk.
+    let mut cache=BTreeMap::new();
+    for _ in 0..8 {
+        let mut changed=false;
+        for i in 0..n {
+            let at=routes[i];
+            if !options[i].iter().any(|c|c.route.pll==at.pll) {continue;}
+            let best=options[i].iter().filter(|c|bank.contains(&c.route.pll)).min_by_key(|c|{
+                let get=|j:usize| if j==i {c.route} else {routes[j]};
+                let duplicate=peers[i].iter().filter(|(j,_)|(routes[*j].lo-c.route.lo).abs()<MIN_SEPARATION)
+                    .map(|&(_,w)|w).sum::<i64>();
+                let mut cost=c.cost;
+                for d in 0..n.min(3) {
+                    let j=(i+d)%n;
+                    let r=get(j);
+                    let mut hits=Vec::new();
+                    for (lag,old) in [r.pll,get((j+n-1)%n).pll,get((j+2*n-2)%n).pll].into_iter().enumerate() {
+                        if lag>0 && (old==0 || old==r.pll) {continue;}
+                        let lines=cache.entry((j,r.rx,r.lo,old)).or_insert_with(||
+                            Route{pll:old,..r}.own(&coeff,&windows[j],GUARD));
+                        if d==0 && lag==0 && tiles[i].tx.is_some() {
+                            cost-=width(lines)*1024;
+                        }
+                        hits.extend_from_slice(lines);
+                    }
+                    cost+=1024*width(&merge(hits));
+                    if d<2 && r.pll!=get((j+n-1)%n).pll {cost+=MHZ;}
+                }
+                (duplicate,cost,c.route.pll!=at.pll,c.route.pll)
+            });
+            if let Some(c)=best && c.route.pll!=at.pll {
+                routes[i]=c.route;
+                changed=true;
+            }
+        }
+        if !changed {break;}
+    }
+    for (tile,r) in tiles.iter_mut().zip(routes) {
+        if tile.tx.is_none() {
+            if tile.muted_tx_pll.is_some() {tile.muted_tx_pll=Some(r.pll);}
+            continue;
+        }
+        let Route{rx,pll,lo,side}=r;
+        let mut if_edges=tile.rf.map(|f|side*(f as i64-lo));
+        if_edges.sort_unstable();
+        tile.rx=rx as u64;
+        tile.tx=Some(Tuning{pll,mixer_lo:lo,side,if_edges});
     }
     Ok(())
 }
@@ -260,7 +350,7 @@ pub(in super::super) fn analysis(state:&Value) -> Result<Value> {
                 let rx=(center as i64-l)*side;
                 let route=Route{rx,pll,lo:l,side};
                 let (image,external)=route.external(&windows,input,mult);
-                let own=width(&route.own(&coeff,&windows,60_000));
+                let own=width(&route.own(&coeff,&windows,GUARD));
                 let cost=own*1024+image*16+external/16;
                 let candidate=(cost,own,image,antenna,pll,side);
                 found+=1;
@@ -282,25 +372,45 @@ pub(in super::super) fn annotate(desc:&mut Value, mult:i64) -> Result<()> {
         let route=Route{rx:row["rx_lo_hz"].as_i64().context("missing RX")?,pll:plls[i],
             lo:row["mixer_lo_hz"].as_i64().unwrap_or(0),side:row["side_sign"].as_i64().unwrap_or(1)};
         let windows:Vec<Span>=serde_json::from_value(row["rf_ranges"].clone())?;
-        let mut mask=route.own(&coeff,&windows,60_000);
+        let mut mask=route.own(&coeff,&windows,GUARD);
         for lag in 0..2 {
             let j=(i+plls.len()-lag)%plls.len();
             let old=plls[(j+plls.len()-1)%plls.len()];
             if old!=0 && old!=plls[j] {
-                mask.extend(Route{pll:old,..route}.own(&coeff,&windows,60_000));
+                mask.extend(Route{pll:old,..route}.own(&coeff,&windows,GUARD));
             }
         }
         let mask=merge(mask);
         total+=width(&mask);
         if !mask.is_empty() {row["spur_mask_hz"]=json!(mask);}
     }
-    desc["spur_model"]=json!({"revision":2,"order":5,"guard_hz":60000,"visit_mask_hz":total});
+    desc["spur_model"]=json!({"revision":3,"order":5,"guard_hz":GUARD,"visit_mask_hz":total,
+        "rx_folds":RX_FOLDS,"source_terms":source_terms(mult),"tone_offset_hz":OFFSET,
+        "basis":"abs(m*X+r*RX+k*G)","projection":"L+side*P"});
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibrated_projection_and_receiver_folds() {
+        let basis=source_terms(2);
+        assert_eq!(basis.len(),115);
+        for (x,r,g,term,expected) in [
+            (948430000i64,940947000i64,2750960000i64,[1,0,0],6450350000i64),
+            (948430000,3646553000,2700960000,[1,0,1],9051310000),
+            (948430000,3026492000,3975960000,[1,0,-1],10979450000),
+            (1824100000,606680000,4500960000,[1,-4,0],9604540000),
+        ] {
+            assert!(basis.contains(&term));
+            let [m,b,k]=term;
+            assert_eq!(2*g+(m*x+b*r+k*g).abs(),expected);
+        }
+        let route=Route{rx:143632886,pll:4225000000,lo:8451920000,side:-1};
+        assert_eq!(route.project(122880000,122910000),[8329010000,8329040000]);
+    }
 
     #[test]
     fn auto_analysis_uses_full_if_and_current_antenna() -> Result<()> {
@@ -343,6 +453,15 @@ mod tests {
             let (_,desc)=encode(&tiles,&rx,&tx,[2_400_000_000,2_450_000_000],&state,0)?;
             assert_eq!(desc["unapplied_rf_ranges"],json!([]));
             assert!(tx.len()<=8);
+            assert_eq!(desc["spur_model"]["revision"],3);
+            for row in desc["positions"].as_array().unwrap() {
+                let windows:Vec<Span>=serde_json::from_value(row["rf_ranges"].clone())?;
+                let masked:Vec<Span>=serde_json::from_value(row.get("spur_mask_hz").cloned().unwrap_or(json!([])))?;
+                assert_eq!(merge(masked.clone()),masked);
+                for cut in masked {
+                    assert!(windows.iter().any(|&span|overlap(span,cut)==cut[1]-cut[0]));
+                }
+            }
             if name=="planned" {
                 assert!(tx.len()>2);
                 let mut probe=state.clone();
