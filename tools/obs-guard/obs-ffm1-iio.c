@@ -368,10 +368,10 @@ static struct observation get_head(volatile uint32_t *reg)
 /* Rust passes a session-private memfd via stdin. Never create a path
  * for TSK1. Slots are reclaimed only after the old FIELD visit and all
  * of its receipts have drained. A pending receipt blocks acknowledgement. */
-static uint32_t task_rows;
+static uint32_t task_rows,task_slots;
 static off_t task_offset(uint32_t rev)
 {
-    return 4 + (off_t)(rev%8u)*(WATCH_HEADER+(WATCH_RECORD+1u)*task_rows);
+    return 4 + (off_t)((rev-1u)%task_slots)*(WATCH_HEADER+(WATCH_RECORD+1u)*task_rows);
 }
 static int task_ack(volatile uint32_t *reg, uint32_t *ack)
 {
@@ -383,6 +383,18 @@ static int task_ack(volatile uint32_t *reg, uint32_t *ack)
        descriptor!=reg[0x3b8/4]) return 0;
     /* Keep a predecessor for the hand-off across a latched visit. */
     uint32_t floor=published-1;
+    /* Reclaim drained pages before releasing their slots to the writer.
+     * Hole punching is optional. Even without it the memfd is bounded
+     * and released by the kernel on close. */
+    uint32_t start=*ack?*ack:1;
+    while(start<floor) {
+        uint32_t span=task_slots-(start-1u)%task_slots;
+        if(span>floor-start) span=floor-start;
+        off_t bytes=(off_t)span*(WATCH_HEADER+(WATCH_RECORD+1u)*task_rows);
+        int reclaimed=fallocate(STDIN_FILENO,3 /* KEEP_SIZE | PUNCH_HOLE */,task_offset(start),bytes);
+        (void)reclaimed;
+        start+=span;
+    }
     if(pwrite(STDIN_FILENO,&floor,sizeof floor,0)!=sizeof floor) return -1;
     *ack=floor;
     return 0;
@@ -492,7 +504,7 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
         if(task_rows) {
             unsigned char v;
             off_t at=task_offset(revision)+WATCH_HEADER+WATCH_RECORD*task_rows+position;
-            if(position<task_rows && pread(STDIN_FILENO,&v,1,at)==1 && v<=90) ms=v;
+            if(revision && position<task_rows && pread(STDIN_FILENO,&v,1,at)==1 && v<=90) ms=v;
         } else if(n>0 && (size_t)n<sizeof path){
             FILE *file=fopen(path,"rb");
             if(file){
@@ -600,6 +612,12 @@ int main(int argc,char **argv)
         unsigned long n=strtoul(rows,&endptr,10);
         if(*endptr || !n || n>WATCH_RESIDENT_MAX) return 2;
         task_rows=(uint32_t)n;
+        const char *slots=getenv("OBS_TASK_SLOTS");
+        if(!slots) return 2;
+        n=strtoul(slots,&endptr,10);
+        if(*endptr || !n || n>2047u ||
+           4ull+n*(WATCH_HEADER+(WATCH_RECORD+1ull)*task_rows)>20ull*1024*1024) return 2;
+        task_slots=(uint32_t)n;
     }
     unsigned long ms=strtoul(argv[2],&endptr,10);
     if(*endptr || !ms || ms>1000) return 2;

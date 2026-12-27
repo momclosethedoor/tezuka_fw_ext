@@ -208,12 +208,6 @@ pub(super) fn only_field_change(scan:&Value, cmd:&Value)->bool {
     &next==scan
 }
 
-// HFN1 never changes an RF coordinate or the public VIEW generation.
-// Each page starts from the original unmarked rows, including CAP2 jobs.
-// TSK1 handoff over a private anonymous file inherited by the collector.
-// Eight slots, independent of the number of FIELD and CAP2 requests.
-// The first word is the reader's oldest live revision. Never overwrite
-// a slot still needed by a pending receipt, even on a stalled reader.
 // Only a directory created by this invocation is owned. Keep it until
 // the collector exits, even if preparation or streaming aborts.
 #[derive(Default)]
@@ -285,21 +279,29 @@ pub(super) fn retire_idle(root:&Path) -> std::io::Result<usize> {
     retire_sessions(root)
 }
 
-const TASK_SLOTS: u32 = 8;
+// TSK1 and CAP2 share one sparse memfd for the installed RF map.
+// The first word is the reader's oldest live revision. Never reuse
+// a slot still needed by a pending receipt, even on a stalled reader.
+const TASK_BYTES:u64=20*1024*1024;
+fn task_slots(stride:u64)->u32 {
+    ((TASK_BYTES-4)/stride).min(2047) as u32
+}
 fn store_task(ring:&mut Option<File>, rev:u32, wat:&[u8], focus:&[u8]) -> Result<()> {
     use std::os::unix::fs::FileExt;
     use std::os::fd::FromRawFd;
     ensure!(wat.len()==32+32*focus.len() && !focus.is_empty(), "invalid task extent");
     let stride=(wat.len()+focus.len()) as u64;
+    let slots=task_slots(stride);
+    ensure!(slots>0,"task table exceeds memory budget");
     if ring.is_none() {
         let fd=unsafe{libc::syscall(libc::SYS_memfd_create,c"obs-wat".as_ptr(),1u32) as i32};
         if fd<0 { return Err(std::io::Error::last_os_error().into()); }
         let f=unsafe{File::from_raw_fd(fd)};
-        f.set_len(4+stride*u64::from(TASK_SLOTS))?;
+        f.set_len(4+stride*u64::from(slots))?;
         *ring=Some(f);
     }
     let file=ring.as_ref().unwrap();
-    let at=4+u64::from(rev%TASK_SLOTS)*stride;
+    let at=4+u64::from((rev-1)%slots)*stride;
     let mut stamp=[0;4];
     file.read_exact_at(&mut stamp,at+8)?;
     let previous=u32::from_le_bytes(stamp);
@@ -313,7 +315,7 @@ fn store_task(ring:&mut Option<File>, rev:u32, wat:&[u8], focus:&[u8]) -> Result
 }
 
 pub(super) struct HotPage {
-    pub(super) ring:Option<File>,
+    ring:Option<File>,
     clean:Vec<u8>, version:u32, joint:bool,
     staged:Option<(u32,Value,Instant)>,
     pub(super) tasks:bool, task_rev:u32, next_rev:u32,
@@ -323,6 +325,9 @@ pub(super) struct HotPage {
 }
 
 impl HotPage {
+    pub(super) fn task_file(&self)->Option<(&File,usize)> {
+        self.ring.as_ref().map(|f|(f,self.clean.len()/32))
+    }
     pub(super) fn new(rows:&[u8],version:u32,joint:bool,tasks:bool)->Self {
         Self {ring:None,clean:rows.to_vec(),version,joint,tasks,task_rev:0,next_rev:1,installed:None,staged:None,stage_at:0,published_at:0}
     }
@@ -377,6 +382,7 @@ impl HotPage {
         self.task_rev=rev;
         let mut summary=plan.summary.clone();
         summary["task_revision"]=json!(rev);
+        summary["task_slots"]=json!(task_slots(32+33*count as u64));
         summary["version"]=json!(self.version);
         Ok(summary)
     }
@@ -532,7 +538,7 @@ const FFM1_SESSION: usize = 0x354;
 
 impl Session {
     pub(super) fn start(config: &Config, directory: &Path, peer: SocketAddr, regs: &Registers,
-        targets: &[Target], hot:bool, ring:Option<&File>, settings:&Value, mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
+        targets: &[Target], hot:bool, ring:Option<(&File,usize)>, settings:&Value, mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
         let log=directory.join("collector.log");
         let mut command=Command::new(&config.collector);
         command.env("OBS_FIELD_PROFILE",settings["field_profile"].as_str().unwrap_or("color"));
@@ -554,9 +560,11 @@ impl Session {
         } else {
             command.env("OBS_RECEIPT_PIPE","1").stdout(Stdio::piped());
         }
-        if let Some(file)=ring {
-            let rows=(file.metadata()?.len()-4)/u64::from(TASK_SLOTS);
-            command.env("OBS_TASK_ROWS",((rows-32)/33).to_string())
+        if let Some((file,rows))=ring {
+            let stride=32+33*rows as u64;
+            let slots=task_slots(stride);
+            ensure!(slots>0 && file.metadata()?.len()==4+stride*u64::from(slots),"task file extent");
+            command.env("OBS_TASK_ROWS",rows.to_string()).env("OBS_TASK_SLOTS",slots.to_string())
                 .stdin(Stdio::from(file.try_clone()?)).stderr(Stdio::null());
         } else {
             command.env_remove("OBS_TASK_ROWS").stdin(Stdio::null()).stderr(File::create(&log)?);

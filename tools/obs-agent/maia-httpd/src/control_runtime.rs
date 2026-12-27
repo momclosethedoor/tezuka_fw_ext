@@ -2952,7 +2952,7 @@ fn worker(
                 let mut renewed=Instant::now();
                 let session=resident_field::Session::start(c.resident_field.as_ref().unwrap(),
                     directory,c.field_video.unwrap_or(c.video),&regs,&targets,field_page.is_some(),
-                    field_page.as_ref().and_then(|page|page.ring.as_ref()),&actual.borrow()["scan"],||{
+                    field_page.as_ref().and_then(|page|page.task_file()),&actual.borrow()["scan"],||{
                         ensure!(!shared.switch.load(Ordering::Acquire),"FFM1 startup cancelled");
                         if guard_rf && renewed.elapsed()>=Duration::from_millis(80) {
                             guard_cmd(&guard_fd,0x4606)?;
