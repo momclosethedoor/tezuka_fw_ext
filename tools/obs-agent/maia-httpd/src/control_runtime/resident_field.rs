@@ -225,24 +225,64 @@ impl LegacyFiles {
         Ok(())
     }
 }
-impl Drop for LegacyFiles {
-    fn drop(&mut self) {
-        let Some(dir)=self.0.take() else { return };
-        if let Ok(entries)=fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name=entry.file_name();
-                let Some(name)=name.to_str() else { continue };
-                let table=name.strip_prefix("WAT1-").and_then(|s|s.split_once('.'))
-                    .is_some_and(|(v,ext)|v.parse::<u32>().is_ok() && matches!(ext,"bin"|"focus"|"json"));
-                if table || matches!(name,"collector.log"|"receipts.jsonl") {
-                    let _=fs::remove_file(entry.path());
-                }
-            }
-        }
-        if let Err(e)=fs::remove_dir(&dir) {
-            eprintln!("FIELD scratch cleanup {}: {e}",dir.display());
+fn retire_files(dir:&Path) -> std::io::Result<usize> {
+    let mut count=0;
+    for entry in fs::read_dir(dir)? {
+        let entry=entry?;
+        if !entry.file_type()?.is_file() { continue; }
+        let name=entry.file_name();
+        let Some(name)=name.to_str() else { continue };
+        let table=name.strip_prefix("WAT1-").and_then(|s|s.split_once('.'))
+            .is_some_and(|(v,ext)| {
+                let (id,task)=v.strip_prefix("task-").map_or((v,false),|x|(x,true));
+                id.bytes().all(|b|b.is_ascii_digit()) && id.parse::<u32>().is_ok()
+                    && (matches!(ext,"bin"|"focus") || (!task && ext=="json"))
+            });
+        if table || matches!(name,"collector.log"|"receipts.jsonl") {
+            fs::remove_file(entry.path())?;
+            count+=1;
         }
     }
+    if fs::read_dir(dir)?.next().is_none() { fs::remove_dir(dir)?; }
+    Ok(count)
+}
+
+impl Drop for LegacyFiles {
+    fn drop(&mut self) {
+        if let Some(dir)=self.0.take() {
+            if let Err(e)=retire_files(&dir) {
+                eprintln!("FIELD scratch cleanup {}: {e}",dir.display());
+            }
+        }
+    }
+}
+
+fn retire_sessions(root:&Path) -> std::io::Result<usize> {
+    let mut count=0;
+    for entry in fs::read_dir(root)? {
+        let entry=entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let name=entry.file_name();
+        let Some(id)=name.to_str().and_then(|s|s.strip_prefix("field-")) else { continue };
+        if !id.bytes().all(|b|b.is_ascii_digit()) || id.parse::<u64>().is_err() { continue; }
+        match retire_files(&entry.path()) {
+            Ok(n)=>count+=n,
+            Err(e)=>eprintln!("FIELD stale session {}: {e}",entry.path().display()),
+        }
+    }
+    Ok(count)
+}
+
+// Caller holds obs-scan-control.lock. An orphaned collector can outlive
+// its controller. If it still owns the reader, leave every session alone.
+pub(super) fn retire_idle(root:&Path) -> std::io::Result<usize> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let owner=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open("/run/obs-field1.lock")?;
+    if unsafe {libc::flock(owner.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    retire_sessions(root)
 }
 
 const TASK_SLOTS: u32 = 8;

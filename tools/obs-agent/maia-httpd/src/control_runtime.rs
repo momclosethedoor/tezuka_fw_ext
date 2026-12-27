@@ -3695,6 +3695,10 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
         "control owner busy"
     );
     fs::create_dir_all(&c.output)?;
+    match resident_field::retire_idle(&c.output) {
+        Ok(n)=>eprintln!("FIELD startup: removed {n} stale files"),
+        Err(e)=>eprintln!("FIELD startup cleanup skipped: {e}"),
+    }
     let manual = c.external_mixer.is_none() && tx::available();
     let scan_agc = attr("in_voltage0_gain_control_mode")?;
     let scan_gain = attr("in_voltage0_hardwaregain")?
