@@ -2736,6 +2736,7 @@ fn worker(
         let applied_next = RefCell::new(None);
         let stall_sample = RefCell::new(Value::Null);
         let watch = RefCell::new(None);
+        let mut legacy_files=resident_field::LegacyFiles::default();
         let resident = RefCell::new(None);
         let result = (|| {
             let mut setup = config_result?;
@@ -2811,7 +2812,7 @@ fn worker(
                         && a["spectrum"]["sweep_wire_version"]==2,
                         "resident FIELD requires FLD2/FFM1 and the physical A/B map");
                     let directory=c.output.join(format!("field-{generation}"));
-                    fs::create_dir(&directory)?;
+                    if !tasks {legacy_files.create(&directory)?;}
                     let joint_rows = regs.read(0x50) == 0x354e424f && matches!(regs.read(0xe4), 1 | 2)
                         && regs.read(0xe0) & 0x100 != 0;
                     let stride=(setup.len()-200)/3;
@@ -2951,7 +2952,7 @@ fn worker(
                 let mut renewed=Instant::now();
                 let session=resident_field::Session::start(c.resident_field.as_ref().unwrap(),
                     directory,c.field_video.unwrap_or(c.video),&regs,&targets,field_page.is_some(),
-                    &actual.borrow()["scan"],||{
+                    field_page.as_ref().and_then(|page|page.ring.as_ref()),&actual.borrow()["scan"],||{
                         ensure!(!shared.switch.load(Ordering::Acquire),"FFM1 startup cancelled");
                         if guard_rf && renewed.elapsed()>=Duration::from_millis(80) {
                             guard_cmd(&guard_fd,0x4606)?;
@@ -3286,6 +3287,7 @@ fn worker(
                 Ok(())
             })
         });
+        drop(legacy_files);
         let result = result.and(field_stop).and(resident_stop);
         let stalled = result.as_ref().is_err_and(|e| e.to_string()==crate::system_reader::PROGRESS_LOST);
         if stalled {

@@ -365,11 +365,45 @@ static struct observation get_head(volatile uint32_t *reg)
     }
     return o;
 }
+/* Rust passes a session-private memfd via stdin. Never create a path
+ * for TSK1. Slots are reclaimed only after the old FIELD visit and all
+ * of its receipts have drained. A pending receipt blocks acknowledgement. */
+static uint32_t task_rows;
+static off_t task_offset(uint32_t rev)
+{
+    return 4 + (off_t)(rev%8u)*(WATCH_HEADER+(WATCH_RECORD+1u)*task_rows);
+}
+static int task_ack(volatile uint32_t *reg, uint32_t *ack)
+{
+    uint32_t descriptor=reg[0x3b8/4], published=descriptor>>10;
+    if(published<=*ack+1 || published>2047u ||
+       (reg[TASK_STATUS/4]&(1u<<11)) ||
+       (reg[STATUS/4]&FIELD_ACTIVE) ||
+       (reg[LEVEL/4]&(FFM_HEAD_AVAILABLE|FFM_LEVEL_COUNT)) ||
+       descriptor!=reg[0x3b8/4]) return 0;
+    /* Keep a predecessor for the hand-off across a latched visit. */
+    uint32_t floor=published-1;
+    if(pwrite(STDIN_FILENO,&floor,sizeof floor,0)!=sizeof floor) return -1;
+    *ack=floor;
+    return 0;
+}
+
 static int load_version(const char *directory,uint32_t version,uint32_t revision,
                         struct watch_table *wat,uint8_t *data)
 {
     if(table_matches(wat,version,revision)) return 0;
     *wat=(struct watch_table){0};
+    if(task_rows) {
+        size_t bytes=WATCH_HEADER+task_rows*WATCH_RECORD;
+        if(!revision || pread(STDIN_FILENO,data,bytes,task_offset(revision))!=(ssize_t)bytes ||
+           watch_table_read(wat,data,bytes,WATCH_RESIDENT_MAX,13000000000ull) ||
+           wat->version!=revision || wat->count!=task_rows) {
+            *wat=(struct watch_table){0};
+            return -1;
+        }
+        wat->task_revision=revision;
+        return 0;
+    }
     char path[1024];
     int n=revision ? snprintf(path,sizeof path,"%s/WAT1-task-%u.bin",directory,revision) :
                      snprintf(path,sizeof path,"%s/WAT1-%u.bin",directory,version);
@@ -455,7 +489,11 @@ static int search_window(struct focus_search *s, volatile uint32_t *reg, const c
         char path[1024];
         int n=revision ? snprintf(path,sizeof path,"%s/WAT1-task-%u.focus",directory,revision) :
                          snprintf(path,sizeof path,"%s/WAT1-%u.focus",directory,version);
-        if(n>0 && (size_t)n<sizeof path){
+        if(task_rows) {
+            unsigned char v;
+            off_t at=task_offset(revision)+WATCH_HEADER+WATCH_RECORD*task_rows+position;
+            if(position<task_rows && pread(STDIN_FILENO,&v,1,at)==1 && v<=90) ms=v;
+        } else if(n>0 && (size_t)n<sizeof path){
             FILE *file=fopen(path,"rb");
             if(file){
                 if(!fseek(file,(long)position,SEEK_SET)){
@@ -557,6 +595,12 @@ int main(int argc,char **argv)
     }
     if(argc!=3) { fprintf(stderr,"usage: obs-ffm1-iio WAT1-version-directory timeout-ms\n");return 2; }
     char *endptr;
+    const char *rows=getenv("OBS_TASK_ROWS");
+    if(rows) {
+        unsigned long n=strtoul(rows,&endptr,10);
+        if(*endptr || !n || n>WATCH_RESIDENT_MAX) return 2;
+        task_rows=(uint32_t)n;
+    }
     unsigned long ms=strtoul(argv[2],&endptr,10);
     if(*endptr || !ms || ms>1000) return 2;
     int rc=1,owner=-1,guard=-1,mem=-1,stream_owned=0,pollfd=-1;
@@ -578,7 +622,7 @@ int main(int argc,char **argv)
     struct watch_table wat={0};
     uint8_t *watch_bytes=malloc(WATCH_HEADER+WATCH_RECORD*WATCH_RESIDENT_MAX+1);
     uint8_t *storage=malloc(storage_bytes);
-    struct field_egress egress={.fd=-1};
+    struct field_egress egress={.fd=-1,.dial=-1};
     const char *host=getenv("OBS_FFM1_HOST"), *port=getenv("OBS_FFM1_PORT");
     bool send_enabled=host && port;
     struct preview_history history;
@@ -693,7 +737,7 @@ int main(int argc,char **argv)
     double receipt_time=0;
     int pending=0,draining=0,failed=0;
     struct focus_search focus={0};
-    uint32_t previous_page=0;
+    uint32_t previous_page=0, task_floor=0;
     struct acquisition_timing timing={0};
     rc=0;
     problem=NULL;
@@ -705,6 +749,7 @@ int main(int argc,char **argv)
             draining=1;
             deadline=monotonic()+1.25;
         }
+        if(send_enabled && !draining && !source_failure) field_reconnect(&egress);
         ssize_t got=-EAGAIN;
         if(capture.started) {
             got=capture_take(&capture,&history,&live);
@@ -762,6 +807,9 @@ int main(int argc,char **argv)
                 pending=1;
             }
             size_t extent=0;
+            /* Report a disconnected host for this visit. A restored socket
+             * must not turn a later orderly STOP into a DMA failure. */
+            int offline=terminal_status==PREVIEW_READY && send_enabled && !source_failure && egress.fd<0;
             if(terminal_status==PREVIEW_READY && send_enabled) {
                 if(source_failure || egress.fd<0) terminal_status=PREVIEW_LOST;
                 else terminal_status=picture_publish(&picture,&obs,&wat,&history,first64,end64,&egress,&extent);
@@ -777,7 +825,7 @@ int main(int argc,char **argv)
             if(send_enabled && !extent) ++skipped;
             picture_bytes+=extent;
             if(report(&picture,&obs,&wat,terminal_status,extent,send_enabled,receipt_time) ||
-               terminal_status!=PREVIEW_READY) failed=1;
+               (!offline && terminal_status!=PREVIEW_READY)) failed=1;
             if(picture_matches(&picture,&obs)) {
                 if(terminal_status==PREVIEW_READY) picture_result(&picture,extent);
                 picture.active=false;
@@ -814,9 +862,11 @@ int main(int argc,char **argv)
            !(reg[LEVEL/4]&FFM_LEVEL_COUNT))) break;
         /* Retire only our own WAT files, after both the old visit and
          * all receipts for it have drained. Never infer drain from age. */
+        if(task_rows && !pending && !draining && !source_failure &&
+           task_ack(reg,&task_floor)<0) { rc=4; problem="TSK1 reader acknowledgement"; break; }
         uint32_t active_page=reg[MAP_VERSION/4];
         if(!previous_page) previous_page=active_page;
-        if(previous_page && active_page!=previous_page && !pending &&
+        if(!task_rows && previous_page && active_page!=previous_page && !pending &&
            !(reg[STATUS/4]&FIELD_ACTIVE) && !(reg[LEVEL/4]&(FFM_HEAD_AVAILABLE|FFM_LEVEL_COUNT)) &&
            active_page==reg[MAP_VERSION/4] && active_page &&
            getenv("OBS_HOT_FIELD")){
@@ -867,8 +917,9 @@ int main(int argc,char **argv)
         fprintf(stderr,"FSB1_CAPTURE blocks=%u peak_pending=%u rejects=%u nice=%d cpu_s=%.9f\n",
             capture.produced,capture.peak,capture.rejected,capture.nice,capture.cpu);
     }
+    int unsent=egress.count || (egress.abandoned && egress.fd<0);
     field_abandon(&egress);
-    if(reg[LOST/4]!=lost_start || pending || failed || egress.abandoned || reg[LEVEL/4]&FFM_LEVEL_COUNT) rc=4;
+    if(reg[LOST/4]!=lost_start || pending || failed || unsent || reg[LEVEL/4]&FFM_LEVEL_COUNT) rc=4;
     fprintf(stderr,"FFM1_STOP bytes=%llu receipt_lost=%u error=%d\n",
         (unsigned long long)history.consumed,reg[LOST/4]-lost_start,rc);
     fprintf(stderr,"FFM1_EGRESS sent=%llu sent_bytes=%llu accepted_bytes=%llu rejected=%llu abandoned=%llu "
@@ -909,6 +960,7 @@ done:
     if(guard>=0) close(guard);
     if(owner>=0) close(owner);
     if(lib) dlclose(lib);
+    if(egress.dial>=0) close(egress.dial);
     if(egress.fd>=0) close(egress.fd);
     for(unsigned i=0;i<FIELD_QUEUE;++i) free(egress.packets[i].bytes);
     free(watch_bytes);free(storage);

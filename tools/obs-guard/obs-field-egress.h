@@ -19,7 +19,9 @@ struct field_egress {
     struct field_packet packets[FIELD_QUEUE];
     unsigned head, count, peak;
     size_t bytes, peak_bytes;
-    int fd, socket_peak;
+    int fd, socket_peak, dial;
+    struct sockaddr_in peer;
+    double next_check, dial_end;
     uint64_t sent, rejected, abandoned, partial, accepted_bytes, sent_bytes, blocked;
     double max_send_s, max_queue_s, max_ready_s;
 };
@@ -36,6 +38,7 @@ static int field_connect(struct field_egress *q, const char *host, const char *p
         q->packets[i].bytes=malloc(12+FIELD_META+max_payload);
         if (!q->packets[i].bytes) return -1;
     }
+    q->peer=addr;
     q->fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
     if (q->fd<0 || setsockopt(q->fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout) ||
         connect(q->fd,(struct sockaddr *)&addr,sizeof addr) || fcntl(q->fd,F_SETFL,O_NONBLOCK))
@@ -76,6 +79,48 @@ static void field_abandon(struct field_egress *q)
     q->abandoned+=q->count;
     q->count=0;
     q->bytes=0;
+}
+
+/* A host restart must not strand the FIELD producer for the rest
+ * of the RF session. Reconnect without waiting in the DMA reader.
+ * Never replay a partial packet or a frame belonging to an old target. */
+static void field_reconnect(struct field_egress *q)
+{
+    double now=monotonic();
+    if(now<q->next_check) return;
+    if(q->fd>=0) {
+        q->next_check=now+0.1;
+        struct pollfd p={.fd=q->fd,.events=POLLRDHUP};
+        if(poll(&p,1,0)>0 && (p.revents&(POLLRDHUP|POLLERR|POLLHUP|POLLNVAL)))
+            field_abandon(q);
+        else return;
+    }
+    if(q->dial<0) {
+        q->next_check=now+0.25;
+        int fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        if(fd<0) return;
+        if(!connect(fd,(struct sockaddr *)&q->peer,sizeof q->peer)) {
+            q->fd=fd;
+            return;
+        }
+        if(errno!=EINPROGRESS) {close(fd);return;}
+        q->dial=fd;
+        q->dial_end=now+FIELD_SEND_DEADLINE_S;
+    }
+    struct pollfd p={.fd=q->dial,.events=POLLOUT};
+    int ready=poll(&p,1,0);
+    if(ready<=0 && now<q->dial_end) {
+        q->next_check=now+0.01;
+        return;
+    }
+    int error=0;
+    socklen_t len=sizeof error;
+    if(ready>0 && (p.revents&POLLOUT) && !(p.revents&(POLLERR|POLLHUP|POLLNVAL))
+       && !getsockopt(q->dial,SOL_SOCKET,SO_ERROR,&error,&len) && !error) {
+        q->fd=q->dial;
+    } else close(q->dial);
+    q->dial=-1;
+    q->next_check=now+0.25;
 }
 
 static void field_pump(struct field_egress *q)

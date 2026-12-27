@@ -66,12 +66,18 @@ int main(int argc,char **argv){
     CHECK((bits==8||bits==12||bits==16)&&ms>=0&&ms<=(bits==8?1000:bits==12?700:500),"duration/bits");
     lease("/run/obs-recording.lock");
     int radio=-1,obs=-1;
+    uint32_t sweep_control=0;
     if(version) {
         uint32_t s[128]={0};
         int guard=open("/dev/obs_fl_guard",O_RDONLY);
         CHECK(guard>=0 && ioctl(guard,0x4605,s)==0 && s[0]==2 && s[1]==2 && !s[2] &&
               s[127]==0x314b5354 && s[18]==version,"expected active TSK1 scan");
         close(guard);
+        /* GET_STATUS word 9 is FLD_CONTROL. Match obs_take's three running
+         * modes exactly. In particular 0x0f means RF grant revoked. */
+        sweep_control=s[9];
+        CHECK(sweep_control==3 || sweep_control==7 || sweep_control==31,
+              "expected running FLD control");
     }else{
         /* During a mixer point the ARM parent owns this lock and TX lease. */
         if(!mix) radio=lease("/run/goofy/radio.lock");
@@ -93,7 +99,7 @@ int main(int argc,char **argv){
     #define R(x) r[(x)/4]
     if(!ms) fprintf(stderr,"OBN=%08x rev=%u state=%x video=%x spectrum=%x recorder=%x mode=%x LO=%"PRIu64" bw=%"PRIu64"\n",
         R(0x50),R(0xe4),R(0x1e0),R(0x284),R(0x20),R(0x10),R(0x34c),lo,bw);
-    CHECK(R(0x50)==0x354e424f && (R(0xe4)==1 || R(0xe4)==2) && (version?(R(0x1e0)==3 && R(0x22c)==version && R(0x284)==0 &&
+    CHECK(R(0x50)==0x354e424f && (R(0xe4)==1 || R(0xe4)==2) && (version?(R(0x1e0)==sweep_control && R(0x22c)==version && R(0x284)==0 &&
           num("/sys/bus/iio/devices/iio:device1/buffer/enable")==0):(R(0x1e0)==0 && R(0x284)==0)) && !(R(0x20)&1) && !(R(0x34c)&1),"expected raw12 OBN5 idle");
     if(!ms)return 0;
     int rec=open("/dev/maia-sdr-recording",O_RDONLY);
@@ -128,7 +134,7 @@ int main(int argc,char **argv){
     R(0x10)=old; __sync_synchronize();
     CHECK(irq&2,"FINISHED timeout");
     CHECK(end>base && end<base+size && !(status&16) && !(end&3) &&
-          (version?(R(0x22c)==version && R(0x1e0)==3 && e2>=e1):lo==num(PHY "out_altvoltage0_RX_LO_frequency")),"invalid capture, overrun or retune");
+          (version?(R(0x22c)==version && R(0x1e0)==sweep_control && e2>=e1):lo==num(PHY "out_altvoltage0_RX_LO_frequency")),"invalid capture, overrun or retune");
     size_t n=end-base;
     n-=n%(bits/4); /* Pack12 may finish midway through an IQ pair. */
     CHECK(n>=(size_t)ms*61440*(bits/4)*95/100,"short capture");

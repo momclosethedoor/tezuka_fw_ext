@@ -210,7 +210,70 @@ pub(super) fn only_field_change(scan:&Value, cmd:&Value)->bool {
 
 // HFN1 never changes an RF coordinate or the public VIEW generation.
 // Each page starts from the original unmarked rows, including CAP2 jobs.
+// TSK1 handoff over a private anonymous file inherited by the collector.
+// Eight slots, independent of the number of FIELD and CAP2 requests.
+// The first word is the reader's oldest live revision. Never overwrite
+// a slot still needed by a pending receipt, even on a stalled reader.
+// Only a directory created by this invocation is owned. Keep it until
+// the collector exits, even if preparation or streaming aborts.
+#[derive(Default)]
+pub(super) struct LegacyFiles(Option<PathBuf>);
+impl LegacyFiles {
+    pub(super) fn create(&mut self, dir:&Path) -> std::io::Result<()> {
+        fs::create_dir(dir)?;
+        self.0=Some(dir.to_owned());
+        Ok(())
+    }
+}
+impl Drop for LegacyFiles {
+    fn drop(&mut self) {
+        let Some(dir)=self.0.take() else { return };
+        if let Ok(entries)=fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name=entry.file_name();
+                let Some(name)=name.to_str() else { continue };
+                let table=name.strip_prefix("WAT1-").and_then(|s|s.split_once('.'))
+                    .is_some_and(|(v,ext)|v.parse::<u32>().is_ok() && matches!(ext,"bin"|"focus"|"json"));
+                if table || matches!(name,"collector.log"|"receipts.jsonl") {
+                    let _=fs::remove_file(entry.path());
+                }
+            }
+        }
+        if let Err(e)=fs::remove_dir(&dir) {
+            eprintln!("FIELD scratch cleanup {}: {e}",dir.display());
+        }
+    }
+}
+
+const TASK_SLOTS: u32 = 8;
+fn store_task(ring:&mut Option<File>, rev:u32, wat:&[u8], focus:&[u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    use std::os::fd::FromRawFd;
+    ensure!(wat.len()==32+32*focus.len() && !focus.is_empty(), "invalid task extent");
+    let stride=(wat.len()+focus.len()) as u64;
+    if ring.is_none() {
+        let fd=unsafe{libc::syscall(libc::SYS_memfd_create,c"obs-wat".as_ptr(),1u32) as i32};
+        if fd<0 { return Err(std::io::Error::last_os_error().into()); }
+        let f=unsafe{File::from_raw_fd(fd)};
+        f.set_len(4+stride*u64::from(TASK_SLOTS))?;
+        *ring=Some(f);
+    }
+    let file=ring.as_ref().unwrap();
+    let at=4+u64::from(rev%TASK_SLOTS)*stride;
+    let mut stamp=[0;4];
+    file.read_exact_at(&mut stamp,at+8)?;
+    let previous=u32::from_le_bytes(stamp);
+    if previous!=0 {
+        file.read_exact_at(&mut stamp,0)?;
+        ensure!(previous<u32::from_le_bytes(stamp),"TSK1 reader has not drained revision {previous}");
+    }
+    file.write_all_at(focus,at+wat.len() as u64)?;
+    file.write_all_at(wat,at)?;
+    Ok(())
+}
+
 pub(super) struct HotPage {
+    pub(super) ring:Option<File>,
     clean:Vec<u8>, version:u32, joint:bool,
     staged:Option<(u32,Value,Instant)>,
     pub(super) tasks:bool, task_rev:u32, next_rev:u32,
@@ -221,7 +284,7 @@ pub(super) struct HotPage {
 
 impl HotPage {
     pub(super) fn new(rows:&[u8],version:u32,joint:bool,tasks:bool)->Self {
-        Self {clean:rows.to_vec(),version,joint,tasks,task_rev:0,next_rev:1,installed:None,staged:None,stage_at:0,published_at:0}
+        Self {ring:None,clean:rows.to_vec(),version,joint,tasks,task_rev:0,next_rev:1,installed:None,staged:None,stage_at:0,published_at:0}
     }
     // Publish immutable metadata before the guard swaps the descriptor.
     // Revisions belong to this installed RF map; never reuse an orphan.
@@ -231,11 +294,10 @@ impl HotPage {
         self.installed=Some(plan.clone());
         Ok(summary)
     }
-    fn publish_mark(&mut self,fd:&File,regs:&Registers,dir:&Path,plan:&Plan,
+    fn publish_mark(&mut self,fd:&File,regs:&Registers,_dir:&Path,plan:&Plan,
                     mark:Option<(usize,u32)>)->Result<Value> {
         let rev=self.next_rev;
         ensure!(rev<=2047,"TSK1 revisions exhausted, stop and restart scan");
-        self.next_rev+=1;
         let count=self.clean.len()/32;
         let mut dto=vec![0u8;16+8*count];
         for (i,w) in [0x314b5354,rev,count as u32,self.task_rev].into_iter().enumerate(){
@@ -259,11 +321,8 @@ impl HotPage {
         }
         let mut wat=plan.bytes.clone();
         put(&mut wat,8,rev);
-        for (ext,data) in [("focus",focus),("bin",wat)] {
-            use std::io::Write;
-            let file=dir.join(format!("WAT1-task-{rev}.{ext}"));
-            File::create_new(file)?.write_all(&data)?;
-        }
+        store_task(&mut self.ring,rev,&wat,&focus)?;
+        self.next_rev+=1;
         let start=Instant::now();
         loop {
             let rc=unsafe{libc::ioctl(fd.as_raw_fd(),0x460d as libc::c_ulong,dto.as_ptr())};
@@ -433,7 +492,7 @@ const FFM1_SESSION: usize = 0x354;
 
 impl Session {
     pub(super) fn start(config: &Config, directory: &Path, peer: SocketAddr, regs: &Registers,
-        targets: &[Target], hot:bool, settings:&Value, mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
+        targets: &[Target], hot:bool, ring:Option<&File>, settings:&Value, mut renew: impl FnMut() -> Result<()>) -> Result<Self> {
         let log=directory.join("collector.log");
         let mut command=Command::new(&config.collector);
         command.env("OBS_FIELD_PROFILE",settings["field_profile"].as_str().unwrap_or("color"));
@@ -450,14 +509,19 @@ impl Session {
         #[cfg(feature="scan-stream-bench")]
         if std::env::var_os("OBS_FFM1_TRACE").is_some() { command.env("OBS_FFM1_TRACE","1"); }
         let trace=cfg!(feature="scan-stream-bench") && std::env::var_os("OBS_FFM1_TRACE").is_some();
-        if trace {
+        if trace && ring.is_none() {
             command.stdout(File::create(directory.join("receipts.jsonl"))?);
         } else {
             command.env("OBS_RECEIPT_PIPE","1").stdout(Stdio::piped());
         }
-        let mut child=command
-            .stdin(Stdio::null())
-            .stderr(File::create(&log)?).spawn()?;
+        if let Some(file)=ring {
+            let rows=(file.metadata()?.len()-4)/u64::from(TASK_SLOTS);
+            command.env("OBS_TASK_ROWS",((rows-32)/33).to_string())
+                .stdin(Stdio::from(file.try_clone()?)).stderr(Stdio::null());
+        } else {
+            command.env_remove("OBS_TASK_ROWS").stdin(Stdio::null()).stderr(File::create(&log)?);
+        }
+        let mut child=command.spawn()?;
         let ready=(|| {
             if let Some(pipe)=&child.stdout {
                 let fd=pipe.as_raw_fd();
@@ -467,7 +531,7 @@ impl Session {
             }
             let start=Instant::now();
             loop {
-                ensure!(child.try_wait()?.is_none(), "FFM1 collector exited before SESSION (see collector.log)");
+                ensure!(child.try_wait()?.is_none(), "FFM1 collector exited before SESSION");
                 if regs.read(FFM1_SESSION)==1 { return Ok(()); }
                 ensure!(start.elapsed()<Duration::from_millis(1500), "FFM1 SESSION readiness timeout");
                 renew()?;
