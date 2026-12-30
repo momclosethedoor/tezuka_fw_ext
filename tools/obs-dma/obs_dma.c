@@ -108,6 +108,7 @@ static int map_region(struct file *f, struct vm_area_struct *vma)
 static const struct file_operations fops={.owner=THIS_MODULE,.open=open_owner,.release=close_owner,.unlocked_ioctl=control,.mmap=map_region};
 static struct miscdevice misc={.minor=MISC_DYNAMIC_MINOR,.name="obs_dma",.fops=&fops,.mode=0600};
 #include "obs_cap2_impl.h"
+#include "obs_prd1_impl.h"
 static void free_regions(void)
 {
  int i; for(i=0;i<2;i++) {
@@ -141,6 +142,7 @@ static int __init begin(void)
   err = cap_register();
   if (err) { misc_deregister(&misc); goto fail; }
  }
+ prd_register();
  __module_get(THIS_MODULE); /* intentional: only reboot relinquishes memory */
  pr_info("obs_dma: ownership PINNED until reboot; close only stops writer\n");
  return 0;

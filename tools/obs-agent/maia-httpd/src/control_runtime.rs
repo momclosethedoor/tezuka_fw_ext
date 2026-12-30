@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 mod calibration;
 mod cap2;
+mod prd1;
 mod fastlock_defaults;
 mod field;
 mod resident_field;
@@ -3811,6 +3812,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     capabilities["iq_burst"]=json!([8,12]);
     capabilities["iq_exclusive"]=capabilities["task_map"].clone();
     capabilities["iq_point"]=json!(manual && c.external_mixer.is_none());
+    capabilities["prd1"]=json!(Path::new("/dev/obs_prd1").exists());
     capabilities["cap2_probe"]=capabilities["task_map"].clone();
     capabilities["analysis_auto_lo"]=json!(manual && c.external_mixer.is_none());
     capabilities["field_profiles"]=json!(["full","color","luma"]);
@@ -3872,6 +3874,7 @@ pub async fn run(path: &Path, listen: SocketAddr) -> Result<()> {
     });
     let control_pipe = tokio::spawn(session::serve(control_listener, shared.clone()));
     let app = Router::new()
+        .route("/api/system/products",axum::routing::post(prd1::products))
         .route("/api/system/iq",axum::routing::post(iq_burst))
         .route("/api/system/control", get(status).post(submit))
         .route("/api/system/fastlock/export",get(export_fastlock))
